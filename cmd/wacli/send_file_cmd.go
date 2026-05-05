@@ -19,6 +19,7 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
 	var mimeOverride string
 	var replyTo string
 	var replyToSender string
+	var ptt bool
 	postSendWait := postSendRetryReceiptWait
 
 	cmd := &cobra.Command{
@@ -61,7 +62,14 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
 				meta map[string]string
 			}
 			res, err := runSendOperation(ctx, reconnectForSend(a), func(ctx context.Context) (sendFileResult, error) {
-				msgID, meta, err := sendFile(ctx, a, toJID, filePath, filename, caption, mimeOverride, replyTo, replyToSender)
+				msgID, meta, err := sendFile(ctx, a, toJID, filePath, sendFileOptions{
+					filename:      filename,
+					caption:       caption,
+					mimeOverride:  mimeOverride,
+					replyTo:       replyTo,
+					replyToSender: replyToSender,
+					ptt:           ptt,
+				})
 				if err != nil {
 					return sendFileResult{}, err
 				}
@@ -95,6 +103,7 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&mimeOverride, "mime", "", "override detected mime type")
 	cmd.Flags().StringVar(&replyTo, "reply-to", "", "message ID to quote/reply to")
 	cmd.Flags().StringVar(&replyToSender, "reply-to-sender", "", "sender JID of the quoted message (required for unsynced group replies)")
+	cmd.Flags().BoolVar(&ptt, "ptt", false, "send OGG/Opus audio as a WhatsApp voice note")
 	cmd.Flags().DurationVar(&postSendWait, "post-send-wait", postSendRetryReceiptWait, "keep the connection alive after send so retry receipts can be handled (0 disables)")
 	return cmd
 }
