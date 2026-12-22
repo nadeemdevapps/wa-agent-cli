@@ -44,6 +44,8 @@ type sendDelegateRequest struct {
 	To                   string   `json:"to,omitempty"`
 	Pick                 int      `json:"pick,omitempty"`
 	Message              string   `json:"message,omitempty"`
+	Messages             []string `json:"messages,omitempty"`
+	IntervalMS           int64    `json:"interval_ms,omitempty"`
 	StatusBackground     string   `json:"status_background_color,omitempty"`
 	StatusFont           *int32   `json:"status_font,omitempty"`
 	Mentions             []string `json:"mentions,omitempty"`
@@ -117,6 +119,9 @@ type sendDelegateResponse struct {
 	Sent           bool                `json:"sent,omitempty"`
 	To             string              `json:"to,omitempty"`
 	ID             string              `json:"id,omitempty"`
+	IDs            []string            `json:"ids,omitempty"`
+	SentCount      int                 `json:"sent_count,omitempty"`
+	Total          int                 `json:"total,omitempty"`
 	Target         string              `json:"target,omitempty"`
 	Reaction       string              `json:"reaction,omitempty"`
 	Question       string              `json:"question,omitempty"`
@@ -164,7 +169,7 @@ func delegateSend(ctx context.Context, flags *rootFlags, req sendDelegateRequest
 	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
 		deadline = parentDeadline
 	}
-	if req.Kind == mediaDownloadKind || req.Kind == syncHealthKind || req.Kind == deleteKind {
+	if req.Kind == mediaDownloadKind || req.Kind == syncHealthKind || req.Kind == deleteKind || req.Kind == "batch" {
 		// DialContext alone does not cancel an established socket. Closing it
 		// wakes a blocked read and lets the owner observe a disconnected caller.
 		stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -204,7 +209,9 @@ func delegateSend(ctx context.Context, flags *rootFlags, req sendDelegateRequest
 		if req.Kind == deleteKind && resp.Error == "" {
 			return sendDelegateResponse{}, deleteOutcomeUnknown(errors.New("malformed reply from the running sync process"))
 		}
-		return sendDelegateResponse{}, errors.New(resp.Error)
+		// Preserve partial batch progress so the caller can report exactly
+		// which messages were accepted before the failure.
+		return resp, errors.New(resp.Error)
 	}
 	return resp, nil
 }
@@ -218,7 +225,7 @@ func tryDelegateSend(ctx context.Context, flags *rootFlags, lockErr error, req s
 		if errors.Is(err, errSendDelegateUnavailable) {
 			return sendDelegateResponse{}, false, lockErr
 		}
-		return sendDelegateResponse{}, true, err
+		return resp, true, err
 	}
 	return resp, true, nil
 }
@@ -306,7 +313,7 @@ func handleSendDelegateConn(ctx context.Context, conn net.Conn, execute sendDele
 	// transport alive through its budget and the final response write.
 	_ = conn.SetDeadline(deadline.Add(sendDelegateResponseGrace))
 
-	if req.Kind == mediaDownloadKind || req.Kind == deleteKind {
+	if req.Kind == mediaDownloadKind || req.Kind == deleteKind || req.Kind == "batch" {
 		// A disconnected caller cancels queued work. Drain any trailing
 		// framing bytes before treating EOF as the end of the request.
 		go func() { _, _ = io.Copy(io.Discard, conn); cancel() }()
@@ -396,6 +403,13 @@ func handleSendDelegateConn(ctx context.Context, conn net.Conn, execute sendDele
 		return
 	}
 
+	if req.Kind == "batch" && pacer.enabled() {
+		// The daemon's send-spacing is a floor for every wire send, including
+		// messages inside a delegated batch.
+		if floor := durationMillis(pacer.spacing.max); req.IntervalMS < floor {
+			req.IntervalMS = floor
+		}
+	}
 	resp, err := execute(requestCtx, req)
 	if pacer.enabled() {
 		// Record completion, not handler entry: recipient resolution, media
@@ -411,7 +425,8 @@ func writeDelegateResult(conn net.Conn, requestCtx context.Context, req sendDele
 		if req.Kind != deleteKind && (requestCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			err = fmt.Errorf("delegated %s failed after dispatch and may still have gone through; check before retrying: %w", req.Kind, err)
 		}
-		resp = sendDelegateResponse{OK: false, Error: err.Error()}
+		resp.OK = false
+		resp.Error = err.Error()
 	}
 	_ = json.NewEncoder(conn).Encode(resp)
 }
@@ -449,6 +464,8 @@ func executeDelegatedSend(parent context.Context, a *app.App, req sendDelegateRe
 		return sendDelegateResponse{OK: err == nil, Media: result}, err
 	case "text":
 		return executeDelegatedText(ctx, a, req)
+	case "batch":
+		return executeDelegatedBatch(ctx, a, req)
 	case "file", "voice", voiceMetadataKind:
 		return executeDelegatedFile(ctx, a, req)
 	case "sticker":

@@ -323,6 +323,21 @@ func (a *App) EnsureAuthed(ctx context.Context) error {
 	return fmt.Errorf("not authenticated; run `wacli auth`")
 }
 
+// WhatsmeowClient opens the WhatsApp session (without connecting) and returns
+// the raw whatsmeow client for the vendored meowcaller voice stack, which
+// installs its call hooks before Connect. Returns an error in read-only mode
+// or if the session client is not the real wa.Client.
+func (a *App) WhatsmeowClient() (*whatsmeow.Client, error) {
+	if err := a.OpenWA(); err != nil {
+		return nil, err
+	}
+	raw, ok := a.WA().(interface{ WhatsmeowClient() *whatsmeow.Client })
+	if !ok || raw.WhatsmeowClient() == nil {
+		return nil, fmt.Errorf("raw whatsmeow client is unavailable")
+	}
+	return raw.WhatsmeowClient(), nil
+}
+
 func (a *App) WA() WAClient {
 	a.waMu.Lock()
 	defer a.waMu.Unlock()
@@ -370,6 +385,20 @@ func (a *App) AllowUnauthed() bool { return a.opts.AllowUnauthed }
 func (a *App) ReadOnly() bool      { return a.opts.ReadOnly }
 
 func (a *App) Connect(ctx context.Context, allowQR bool, qrWriter func(string)) error {
+	return a.connect(ctx, allowQR, qrWriter, false)
+}
+
+// ConnectDetachedSocket connects an already-authenticated session with the
+// websocket detached from ctx: cancelling ctx (SIGINT/SIGTERM/--timeout)
+// does not close the socket, so the caller can still send a final stanza
+// (e.g. a call <terminate>) before Close disconnects. The dial itself is
+// still bounded and cancelled with ctx; only an established socket
+// survives. No QR pairing is offered.
+func (a *App) ConnectDetachedSocket(ctx context.Context) error {
+	return a.connect(ctx, false, nil, true)
+}
+
+func (a *App) connect(ctx context.Context, allowQR bool, qrWriter func(string), detachSocket bool) error {
 	if a.opts.ReadOnly {
 		return fmt.Errorf("read-only mode: command would connect to WhatsApp")
 	}
@@ -392,8 +421,9 @@ func (a *App) Connect(ctx context.Context, allowQR bool, qrWriter func(string)) 
 		return err
 	}
 	if err := a.wa.Connect(ctx, wa.ConnectOptions{
-		AllowQR:  allowQR,
-		OnQRCode: qrWriter,
+		AllowQR:      allowQR,
+		OnQRCode:     qrWriter,
+		DetachSocket: detachSocket,
 	}); err != nil {
 		return err
 	}

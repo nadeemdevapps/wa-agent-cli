@@ -130,6 +130,16 @@ func (c *Client) connectedClient() *whatsmeow.Client {
 	return cli
 }
 
+// WhatsmeowClient returns the underlying whatsmeow client, or nil before the
+// session store is opened. It exists for the vendored meowcaller voice stack
+// (internal/meowcaller), which must wrap the raw client before it connects;
+// everything else should use this wrapper's methods.
+func (c *Client) WhatsmeowClient() *whatsmeow.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.client
+}
+
 func (c *Client) IsConnected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -209,8 +219,9 @@ type ConnectOptions struct {
 	// DetachSocket, when true, connects the websocket with a detached
 	// context so it is not closed when the caller's context is cancelled.
 	// This allows graceful shutdown to send a final PresenceUnavailable
-	// stanza before the client is disconnected. Only sync uses this;
-	// other commands keep the default (false) so --timeout and signal
+	// stanza before the client is disconnected. Only sync and `wacli call`
+	// (which must send <terminate> after an interrupt) use this; other
+	// commands keep the default (false) so --timeout and signal
 	// cancellation still bound the connection.
 	DetachSocket bool
 }

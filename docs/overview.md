@@ -30,7 +30,8 @@ Read when: you need the user-facing command map, global flags, store model, or l
 - [sync](sync.md) - sync messages, contacts, groups, channels, and optional media.
 - [messages](messages.md) - list, search, show, and contextualize stored messages.
 - [calls](calls.md) - list stored WhatsApp call events.
-- [send](send.md) - send text, files, stickers, statuses, replies, and reactions.
+- [call](call.md) - place an outbound voice call (ring test, no audio).
+- [send](send.md) - send text, batch text, files, stickers, statuses, replies, and reactions.
 - [media](media.md) - download media attached to stored messages.
 - [contacts](contacts.md) - search contacts and manage local aliases/tags.
 - [contacts import-system](contacts-import-system.md) - import macOS Contacts names into local contact metadata.

@@ -28,6 +28,7 @@ func newSendCmd(flags *rootFlags) *cobra.Command {
 		Short: "Send messages",
 	}
 	cmd.AddCommand(newSendTextCmd(flags))
+	cmd.AddCommand(newSendBatchCmd(flags))
 	cmd.AddCommand(newSendFileCmd(flags))
 	cmd.AddCommand(newSendStickerCmd(flags))
 	cmd.AddCommand(newSendVoiceCmd(flags))

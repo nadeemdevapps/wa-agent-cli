@@ -46,3 +46,23 @@ go.work.sum
 
 # Node dependencies
 node_modules/
+
+# Local WhatsApp session/state — never commit
+session.db
+session.db-*
+wacli.db
+wacli.db-*
+*.sqlite
+*.sqlite3
+*.session
+creds.json
+auth-state/
+.last-send-at
+LOCK
+.env.*
+!.env.example
+/wacli-call-test
+HEARTBEAT
+.send.sock
+config.yaml
+**/media/

@@ -14,6 +14,7 @@ Generic connection errors do not automatically start a fresh send: a disconnect 
 
 ```bash
 wacli send text --to RECIPIENT --message TEXT [--message-escapes] [--pick N] [--mention USER] [--no-preview] [--allow-self] [--ephemeral] [--ephemeral-duration DURATION] [--reply-to MSG_ID] [--reply-to-sender JID] [--post-send-wait 2s]
+wacli send batch --to RECIPIENT [--file PATH] [--interval 1s] [--pick N] [--preview] [--allow-self] [--post-send-wait 2s]
 wacli send file --to RECIPIENT --file PATH [--pick N] [--caption TEXT] [--filename NAME] [--mime TYPE] [--as auto|document|audio|image|video] [--ptt [--seconds N] [--waveform L1,...,L64]] [--reply-to MSG_ID] [--reply-to-sender JID] [--post-send-wait 2s]
 wacli send sticker --to RECIPIENT --file PATH [--pick N] [--reply-to MSG_ID] [--reply-to-sender JID] [--post-send-wait 2s]
 wacli send voice --to RECIPIENT --file PATH [--pick N] [--mime TYPE] [--seconds N] [--waveform L1,...,L64] [--reply-to MSG_ID] [--reply-to-sender JID] [--post-send-wait 2s]
@@ -28,9 +29,20 @@ wacli poll show --to RECIPIENT --id MSG_ID [--json]
 wacli polls list [--chat RECIPIENT] [--limit N] [--json]
 ```
 
+## Batch text
+
+`send batch` sends many plain-text messages to one recipient over a single WhatsApp connection, avoiding the process startup and reconnect cost of repeated `send text` commands. Messages are read one per line from `--file`, or from stdin when `--file` is omitted; blank lines are ignored. Input is capped at 5 MiB and 1,000 messages.
+
+`--interval` (default `1s`, minimum `100ms`) is measured from the start of one send to the start of the next. If a send itself takes longer than the interval, the next message goes immediately instead of waiting another full interval. Link previews are disabled by default for speed; pass `--preview` to fetch them. If a message fails, the batch stops and reports how many messages were already accepted. Known pre-send lookup failures may retry once after reconnect, as with `send text`; a generic disconnect can mean the failed message actually went through, so check history before resending. When `sync --follow` owns the store, the whole batch is delegated to that process and still uses its existing connection; the batch holds the delegated send slot until it finishes, and the daemon `--send-spacing` value acts as a floor for the batch interval.
+
+```bash
+printf 'hi 😀\nhi 😁\nhi 😂\n' | wacli send batch --to 1234567890 --interval 1s
+wacli send batch --to mom --file ./messages.txt --interval 2s
+```
+
 ## Recipients
 
-- `send text`, `send file`, `send sticker`, `send voice`, `send location`, and `send contact` accept a JID, phone number, or synced contact/group/chat name.
+- `send text`, `send batch`, `send file`, `send sticker`, `send voice`, `send location`, and `send contact` accept a JID, phone number, or synced contact/group/chat name.
 - Channel JIDs use `...@newsletter`; `send text` and `send file` can target channels when the authenticated account has posting permission.
 - If a name matches multiple recipients, interactive terminals prompt.
 - In scripts, use `--pick N` to choose a displayed match.
