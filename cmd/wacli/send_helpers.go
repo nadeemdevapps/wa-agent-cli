@@ -112,7 +112,9 @@ func runOperationWithRetry[T any](
 	}
 
 	var zero T
-	if !retryable(err) || ctx.Err() != nil {
+	// A nil reconnect disables the retry: concurrent no-confirm batch
+	// sends must not disconnect each other mid-flight.
+	if reconnect == nil || !retryable(err) || ctx.Err() != nil {
 		return zero, err
 	}
 	if reconnectErr := reconnect(ctx); reconnectErr != nil {

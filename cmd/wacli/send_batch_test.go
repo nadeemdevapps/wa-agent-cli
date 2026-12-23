@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -121,23 +122,29 @@ func TestBatchValidation(t *testing.T) {
 	if err := validateBatchInterval(50 * time.Millisecond); err == nil {
 		t.Fatal("too-small interval accepted")
 	}
-	if err := validateBatchTimeout(32*time.Second, 20, time.Second, 2*time.Second); err != nil {
+	if err := validateBatchTimeout(32*time.Second, 20, time.Second, 2*time.Second, batchOptions{}); err != nil {
 		t.Fatalf("valid timeout rejected: %v", err)
 	}
-	if err := validateBatchTimeout(31*time.Second, 20, time.Second, 2*time.Second); err == nil {
+	if err := validateBatchTimeout(31*time.Second, 20, time.Second, 2*time.Second, batchOptions{}); err == nil {
 		t.Fatal("too-small timeout accepted")
 	}
 }
 
 func TestSendBatchCommandFlags(t *testing.T) {
 	cmd := newSendBatchCmd(&rootFlags{})
-	for _, name := range []string{"to", "file", "interval", "allow-self", "preview", "post-send-wait"} {
+	for _, name := range []string{"to", "file", "interval", "allow-self", "preview", "post-send-wait", "no-confirm", "validate-at-end", "validate-wait"} {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Fatalf("missing --%s flag", name)
 		}
 	}
 	if got := cmd.Flags().Lookup("interval").DefValue; got != "1s" {
 		t.Fatalf("interval default = %q", got)
+	}
+	if got := cmd.Flags().Lookup("no-confirm").DefValue; got != "false" {
+		t.Fatalf("no-confirm default = %q, want confirm mode by default", got)
+	}
+	if got := cmd.Flags().Lookup("validate-wait").DefValue; got != "15s" {
+		t.Fatalf("validate-wait default = %q", got)
 	}
 }
 
@@ -150,5 +157,189 @@ func TestExecuteDelegatedBatchValidation(t *testing.T) {
 	}
 	if _, err := executeDelegatedBatch(context.Background(), nil, sendDelegateRequest{Messages: []string{"hi"}, IntervalMS: 1000, PostSendWaitMS: -1}); err == nil {
 		t.Fatal("negative delegated post-send wait accepted")
+	}
+	if _, err := executeDelegatedBatch(context.Background(), nil, sendDelegateRequest{Messages: []string{"hi"}, IntervalMS: 1000, NoConfirm: true, ValidateAtEnd: true, ValidateWaitMS: -1}); err == nil {
+		t.Fatal("negative delegated validate wait accepted")
+	}
+	if _, err := executeDelegatedBatch(context.Background(), nil, sendDelegateRequest{Messages: []string{"hi"}, IntervalMS: 1000, ValidateAtEnd: true, ValidateWaitMS: int64((maxBatchValidateWait + time.Second) / time.Millisecond)}); err == nil {
+		t.Fatal("oversized delegated validate wait accepted")
+	}
+}
+
+func TestBatchDelegateKindSelection(t *testing.T) {
+	// Plain batches keep the old kind so older daemons still serve them;
+	// no-confirm/validate must use the new kind so an older daemon
+	// rejects instead of silently running confirm mode.
+	if got := (batchOptions{}).delegateKind(); got != batchKind {
+		t.Fatalf("plain kind = %q", got)
+	}
+	for _, opts := range []batchOptions{{noConfirm: true}, {validate: true}, {noConfirm: true, validate: true}} {
+		if got := opts.delegateKind(); got != batchNoConfirmKind {
+			t.Fatalf("opts %+v kind = %q", opts, got)
+		}
+	}
+	if err := validateBatchOptions(batchOptions{validateWait: maxBatchValidateWait + time.Second}); err == nil {
+		t.Fatal("oversized validate wait accepted")
+	}
+	if err := validateBatchOptions(batchOptions{validateWait: -time.Second}); err == nil {
+		t.Fatal("negative validate wait accepted")
+	}
+}
+
+// A send that never gets its acknowledgement must not delay dispatch of
+// the following messages in no-confirm mode.
+func TestRunBatchSendNoConfirmDoesNotBlockOnAck(t *testing.T) {
+	started := make(chan int, 5)
+	release := make(chan struct{})
+	done := make(chan struct{})
+	var outcome batchOutcome
+	var err error
+	go func() {
+		defer close(done)
+		outcome, err = runBatchSendNoConfirm(context.Background(),
+			[]string{"1", "2", "3", "4", "5"}, 100*time.Millisecond,
+			func(ctx context.Context, index int, message string) (batchSendResult, error) {
+				started <- index
+				<-release // acknowledgement never arrives until released
+				return batchSendResult{ID: message}, nil
+			})
+	}()
+	deadline := time.After(2 * time.Second)
+	for i := 0; i < 5; i++ {
+		select {
+		case <-started:
+		case <-deadline:
+			t.Fatalf("only %d/5 messages dispatched while acks were blocked", i)
+		}
+	}
+	close(release)
+	<-done
+	if err != nil {
+		t.Fatalf("runBatchSendNoConfirm: %v", err)
+	}
+	if len(outcome.Results) != 5 || len(outcome.Failures) != 0 {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	for i, result := range outcome.Results {
+		if result.Index != i+1 {
+			t.Fatalf("results out of order: %+v", outcome.Results)
+		}
+	}
+}
+
+func TestRunBatchSendNoConfirmCollectsFailuresAndContinues(t *testing.T) {
+	outcome, err := runBatchSendNoConfirm(context.Background(),
+		[]string{"1", "2", "3", "4", "5"}, minBatchInterval,
+		func(ctx context.Context, index int, message string) (batchSendResult, error) {
+			if index == 1 || index == 3 {
+				return batchSendResult{}, errors.New("boom")
+			}
+			return batchSendResult{ID: message}, nil
+		})
+	if err == nil || !strings.Contains(err.Error(), "2/5 messages failed") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(outcome.Results) != 3 || len(outcome.Failures) != 2 {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	if outcome.Failures[0].Index != 2 || outcome.Failures[1].Index != 4 {
+		t.Fatalf("failures = %+v", outcome.Failures)
+	}
+	if outcome.Results[0].Index != 1 || outcome.Results[1].Index != 3 || outcome.Results[2].Index != 5 {
+		t.Fatalf("results = %+v", outcome.Results)
+	}
+}
+
+// The in-flight window bounds queued goroutines: with a window of 2 and
+// blocked acks, a third send must not start until one settles.
+func TestRunBatchSendNoConfirmBackpressure(t *testing.T) {
+	var mu sync.Mutex
+	started := 0
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = runBatchSendNoConfirmWithClock(context.Background(),
+			[]string{"1", "2", "3", "4"}, minBatchInterval,
+			func(ctx context.Context, index int, message string) (batchSendResult, error) {
+				mu.Lock()
+				started++
+				mu.Unlock()
+				<-release
+				return batchSendResult{ID: message}, nil
+			}, 2, time.Now, sleepWithContext)
+	}()
+	time.Sleep(450 * time.Millisecond)
+	mu.Lock()
+	got := started
+	mu.Unlock()
+	if got != 2 {
+		t.Fatalf("started = %d, want exactly the in-flight window of 2", got)
+	}
+	close(release)
+	<-done
+}
+
+func TestRunBatchSendNoConfirmCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	now := time.Unix(100, 0)
+	outcome, err := runBatchSendNoConfirmWithClock(ctx,
+		[]string{"1", "2", "3"}, time.Second,
+		func(ctx context.Context, index int, message string) (batchSendResult, error) {
+			return batchSendResult{ID: message}, nil
+		}, maxBatchInFlight,
+		func() time.Time { return now },
+		func(ctx context.Context, d time.Duration) { cancel() })
+	if err == nil || !strings.Contains(err.Error(), "dispatch stopped") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(outcome.Results) != 1 {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+}
+
+func TestValidateBatchReceiptsCounting(t *testing.T) {
+	outcome := batchOutcome{
+		Results:  []batchSendResult{{Index: 1, ID: "a"}, {Index: 2, ID: "b"}, {Index: 3, ID: "c"}},
+		Failures: []batchFailure{{Index: 4, Error: "boom"}},
+	}
+	lookup := func(id string) (int, int, error) {
+		switch id {
+		case "a":
+			return 1, 1, nil // delivered and read
+		case "b":
+			return 1, 0, nil // delivered
+		default:
+			return 0, 0, nil // no receipt yet
+		}
+	}
+	validation := validateBatchReceipts(context.Background(), outcome, 0, lookup)
+	want := batchValidation{Accepted: 3, Failed: 1, Delivered: 2, Read: 1, Pending: 1}
+	if validation != want {
+		t.Fatalf("validation = %+v, want %+v", validation, want)
+	}
+}
+
+// Receipts that arrive during the wait are picked up by polling, and the
+// wait ends early once everything is delivered.
+func TestValidateBatchReceiptsPollsUntilDelivered(t *testing.T) {
+	outcome := batchOutcome{Results: []batchSendResult{{Index: 1, ID: "a"}}}
+	now := time.Unix(100, 0)
+	calls := 0
+	validation := validateBatchReceiptsWithClock(context.Background(), outcome, 10*time.Second,
+		func(id string) (int, int, error) {
+			calls++
+			if calls < 3 {
+				return 0, 0, nil
+			}
+			return 1, 0, nil
+		},
+		func() time.Time { return now },
+		func(ctx context.Context, d time.Duration) { now = now.Add(d) })
+	if validation.Delivered != 1 || validation.Pending != 0 {
+		t.Fatalf("validation = %+v", validation)
+	}
+	if calls != 3 {
+		t.Fatalf("lookup calls = %d, want polling to stop once delivered", calls)
 	}
 }

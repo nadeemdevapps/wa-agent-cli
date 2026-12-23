@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/openclaw/wacli/internal/app"
@@ -273,6 +274,10 @@ type textSendOptions struct {
 	// thumbnail upload) so the output-owning caller can render them. Nil drops
 	// them.
 	warn func(string)
+	// persistMu, when set, serializes the local history write. Concurrent
+	// no-confirm batch sends would otherwise race the store's short busy
+	// timeout and lose history rows (and their delivery receipts).
+	persistMu *sync.Mutex
 }
 
 type resolvedTextEphemeral struct {

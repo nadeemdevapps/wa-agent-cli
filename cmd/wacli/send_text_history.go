@@ -22,6 +22,10 @@ func sendTextWithHistory(ctx context.Context, a sendApp, reconnect func(context.
 	if err != nil {
 		return "", nil, err
 	}
+	if options.persistMu != nil {
+		options.persistMu.Lock()
+		defer options.persistMu.Unlock()
+	}
 	storeErr := persistOutboundTextWith(ctx, a.DB(), a.WA(), to, string(id), text, time.Now().UTC(), replyContext)
 	return id, storeErr, nil
 }

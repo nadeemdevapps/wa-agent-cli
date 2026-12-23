@@ -14,7 +14,7 @@ Generic connection errors do not automatically start a fresh send: a disconnect 
 
 ```bash
 wacli send text --to RECIPIENT --message TEXT [--message-escapes] [--pick N] [--mention USER] [--no-preview] [--allow-self] [--ephemeral] [--ephemeral-duration DURATION] [--reply-to MSG_ID] [--reply-to-sender JID] [--post-send-wait 2s]
-wacli send batch --to RECIPIENT [--file PATH] [--interval 1s] [--pick N] [--preview] [--allow-self] [--post-send-wait 2s]
+wacli send batch --to RECIPIENT [--file PATH] [--interval 1s] [--pick N] [--preview] [--allow-self] [--post-send-wait 2s] [--no-confirm] [--validate-at-end] [--validate-wait 15s]
 wacli send file --to RECIPIENT --file PATH [--pick N] [--caption TEXT] [--filename NAME] [--mime TYPE] [--as auto|document|audio|image|video] [--ptt [--seconds N] [--waveform L1,...,L64]] [--reply-to MSG_ID] [--reply-to-sender JID] [--post-send-wait 2s]
 wacli send sticker --to RECIPIENT --file PATH [--pick N] [--reply-to MSG_ID] [--reply-to-sender JID] [--post-send-wait 2s]
 wacli send voice --to RECIPIENT --file PATH [--pick N] [--mime TYPE] [--seconds N] [--waveform L1,...,L64] [--reply-to MSG_ID] [--reply-to-sender JID] [--post-send-wait 2s]
@@ -39,6 +39,10 @@ wacli polls list [--chat RECIPIENT] [--limit N] [--json]
 printf 'hi 😀\nhi 😁\nhi 😂\n' | wacli send batch --to 1234567890 --interval 1s
 wacli send batch --to mom --file ./messages.txt --interval 2s
 ```
+
+`--no-confirm` dispatches each message at the interval without waiting for the previous WhatsApp acknowledgement, for large loops where acknowledgement latency would otherwise stretch the pace. Up to 32 sends may be in flight at once; a full window pauses dispatch (backpressure) instead of queueing without bound. A failed message no longer stops the batch — dispatch continues and every failure is listed at the end (`failures` in JSON), and the command still waits for all dispatched sends to settle before exiting. Reconnect-retry is disabled in this mode so one send cannot disconnect the others mid-flight. WhatsApp may still pace or reject rapid sends server-side; `--no-confirm` removes only the local wait, and the 1,000-message cap and 100ms minimum interval still apply.
+
+`--validate-at-end` adds an end-of-batch delivery report, with or without `--no-confirm`: after the last send settles it waits up to `--validate-wait` (default `15s`, `0` checks once) for recipient delivery/read receipts and reports `accepted`/`failed`/`delivered`/`read`/`pending` counts (`validation` in JSON). `pending` means WhatsApp accepted the message but no receipt was seen yet — for example the recipient is offline — and is not proof of failure. Validation replaces the `--post-send-wait` pause. When delegated, `--no-confirm`/`--validate-at-end` require a daemon running the same build: an older `sync --follow` rejects the request instead of silently running confirm mode, so restart it after upgrading.
 
 ## Recipients
 

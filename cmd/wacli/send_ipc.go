@@ -97,6 +97,9 @@ type sendDelegateRequest struct {
 	GroupLinkedParent    string   `json:"group_linked_parent,omitempty"`
 	GroupResetInvite     bool     `json:"group_reset_invite,omitempty"`
 	PostSendWaitMS       int64    `json:"post_send_wait_ms,omitempty"`
+	NoConfirm            bool     `json:"no_confirm,omitempty"`
+	ValidateAtEnd        bool     `json:"validate_at_end,omitempty"`
+	ValidateWaitMS       int64    `json:"validate_wait_ms,omitempty"`
 	TimeoutMS            int64    `json:"timeout_ms,omitempty"`
 	DeadlineUnixMS       int64    `json:"deadline_unix_ms,omitempty"`
 	RetryOnPhone         bool     `json:"retry_on_phone,omitempty"`
@@ -122,14 +125,19 @@ type sendDelegateResponse struct {
 	IDs            []string            `json:"ids,omitempty"`
 	SentCount      int                 `json:"sent_count,omitempty"`
 	Total          int                 `json:"total,omitempty"`
-	Target         string              `json:"target,omitempty"`
-	Reaction       string              `json:"reaction,omitempty"`
-	Question       string              `json:"question,omitempty"`
-	Options        []string            `json:"options,omitempty"`
-	Selected       []string            `json:"selected,omitempty"`
-	SelectedOption *selectOption       `json:"selected_option,omitempty"`
-	File           map[string]string   `json:"file,omitempty"`
-	StoreWarning   string              `json:"store_warning,omitempty"`
+	// BatchResults/Failures/Validation carry the per-message outcome of a
+	// batch (indexes included, since no-confirm failures leave gaps).
+	BatchResults    []batchSendResult `json:"batch_results,omitempty"`
+	BatchFailures   []batchFailure    `json:"batch_failures,omitempty"`
+	BatchValidation *batchValidation  `json:"batch_validation,omitempty"`
+	Target          string            `json:"target,omitempty"`
+	Reaction        string            `json:"reaction,omitempty"`
+	Question        string            `json:"question,omitempty"`
+	Options         []string          `json:"options,omitempty"`
+	Selected        []string          `json:"selected,omitempty"`
+	SelectedOption  *selectOption     `json:"selected_option,omitempty"`
+	File            map[string]string `json:"file,omitempty"`
+	StoreWarning    string            `json:"store_warning,omitempty"`
 	// GroupInfoSuperseded marks a delegated group info answer that the sync
 	// did not store because the group changed while it was in flight.
 	GroupInfoSuperseded bool                 `json:"group_info_superseded,omitempty"`
@@ -169,7 +177,7 @@ func delegateSend(ctx context.Context, flags *rootFlags, req sendDelegateRequest
 	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
 		deadline = parentDeadline
 	}
-	if req.Kind == mediaDownloadKind || req.Kind == syncHealthKind || req.Kind == deleteKind || req.Kind == "batch" {
+	if req.Kind == mediaDownloadKind || req.Kind == syncHealthKind || req.Kind == deleteKind || isBatchKind(req.Kind) {
 		// DialContext alone does not cancel an established socket. Closing it
 		// wakes a blocked read and lets the owner observe a disconnected caller.
 		stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -313,7 +321,7 @@ func handleSendDelegateConn(ctx context.Context, conn net.Conn, execute sendDele
 	// transport alive through its budget and the final response write.
 	_ = conn.SetDeadline(deadline.Add(sendDelegateResponseGrace))
 
-	if req.Kind == mediaDownloadKind || req.Kind == deleteKind || req.Kind == "batch" {
+	if req.Kind == mediaDownloadKind || req.Kind == deleteKind || isBatchKind(req.Kind) {
 		// A disconnected caller cancels queued work. Drain any trailing
 		// framing bytes before treating EOF as the end of the request.
 		go func() { _, _ = io.Copy(io.Discard, conn); cancel() }()
@@ -403,7 +411,7 @@ func handleSendDelegateConn(ctx context.Context, conn net.Conn, execute sendDele
 		return
 	}
 
-	if req.Kind == "batch" && pacer.enabled() {
+	if isBatchKind(req.Kind) && pacer.enabled() {
 		// The daemon's send-spacing is a floor for every wire send, including
 		// messages inside a delegated batch.
 		if floor := durationMillis(pacer.spacing.max); req.IntervalMS < floor {
@@ -464,7 +472,7 @@ func executeDelegatedSend(parent context.Context, a *app.App, req sendDelegateRe
 		return sendDelegateResponse{OK: err == nil, Media: result}, err
 	case "text":
 		return executeDelegatedText(ctx, a, req)
-	case "batch":
+	case batchKind, batchNoConfirmKind:
 		return executeDelegatedBatch(ctx, a, req)
 	case "file", "voice", voiceMetadataKind:
 		return executeDelegatedFile(ctx, a, req)
