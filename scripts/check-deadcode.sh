@@ -13,9 +13,16 @@ for scope in production tests; do
     cat "$output_file"
     exit 1
   fi
-  if [[ -s "$output_file" ]]; then
+  # internal/meowcaller is a vendored library (see its VENDORED.md): much of
+  # its API (group calls, video, call links) is intentionally not wired up
+  # yet, so unreachable findings there are expected and not failures.
+  filtered_file="$(mktemp)"
+  grep -v '^internal/meowcaller/' "$output_file" > "$filtered_file" || true
+  if [[ -s "$filtered_file" ]]; then
     printf 'Unreachable code in %s scope:\n' "$scope" >&2
-    cat "$output_file"
+    cat "$filtered_file"
+    rm "$filtered_file"
     exit 1
   fi
+  rm "$filtered_file"
 done
