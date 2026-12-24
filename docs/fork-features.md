@@ -191,6 +191,42 @@ scripts/whatsapp-send/whatsapp-send.py --to 1234567890 \
   (simulated runner, 11 tests — sequence, har bubble par typing, failure
   cases, duration cap; koi asal WhatsApp call nahi).
 
+## 6. Level 2 approval queue — `scripts/whatsapp-approval/`
+
+Level 1 sirf alert tha; Level 2 mein naya message aye to alert ke saath
+reply draft bhi banta hai, owner main chat mein approve/edit/reject
+karta hai, approve par hi typing pipeline (section 5) se jata hai.
+**Auto-reply nahi hai.** Detail: `scripts/whatsapp-approval/README.md`.
+
+- **Hook ki hadd:** hook sirf bash poll + wake hai, draft nahi bana
+  sakta. Draft wake honay wala main-chat agent banata hai (hook prompt
+  mein flow likha hai); script sirf tiers, queue aur status sambhalta hai.
+- **Contact tiers (`tiers.json`, number/JID kabhi nahi — naam/alias ya
+  `chat_hash` se match):** `approval_only` (Close Contact/Sister/family —
+  draft ban sakta hai lekin har reply par explicit approval, serious/
+  emotional par draft bhi owner ki hidayat ke baghair nahi, TTL 6h),
+  `draft` (default DM — alert + draft, approve/edit/reject, TTL 12h),
+  `alert_only` (groups, unknown sender — sirf alert, `add` refuse
+  karta hai). Resolution: hash entry → naam entry → group default →
+  unknown sender → default.
+- **Queue (`approval-queue.jsonl`, 0600, lock + atomic rewrite):** ek
+  line = ek draft (`aq-xxxxxx`, chat naam, incoming previews/quoted,
+  draft bubbles, revision, expiry, history). Status:
+  `pending → approved → sending → sent|failed`, ya `rejected|expired`.
+  Edit sirf pending/failed par, dobara approval chahiye. TTL par stale
+  draft expire; terminal status par incoming preview scrub.
+- **Send:** recipient JID queue mein record nahi hota — send ke waqt
+  `wacli.db` se naam (exact) ya `chat_hash` match kar ke sirf memory
+  mein resolve hota hai, duplicate naam par helper ruk jata hai.
+  `--to` sirf usi send ke liye hai, output se redact ho jata hai.
+  Bina approve send refuse hota hai; `sending` mark double-send rokta hai.
+- **Hadd:** draft agent banata hai (owner door ho to pending TTL par
+  expire, reminder nahi), quote-reply send queue se wire nahi, ek
+  draft = ek batched alert.
+- Test: `cd scripts/whatsapp-approval && python3 -m unittest
+  test_approval_queue` (simulated queue/tiers, fake recipient, pipeline
+  dry-run, 8 tests — koi asal message nahi jata).
+
 ## Kahin aur clone kar ke continue karna
 
 ```bash
@@ -227,3 +263,7 @@ hai, us ke updates alag se vendor karne parte hain (`VENDORED.md` dekho).
   quote-reply preview + `quoted` + `time_pkt`, seen-cancel, group aam
   message khamosh, PN/LID mention, group quote-reply (dono tareeqay),
   batch/reply-cancel, session-revoked alert dedupe + re-pair reset.
+- Approval queue simulated queue/tiers se test hoti hai
+  (`scripts/whatsapp-approval/test_approval_queue.py`): tier resolution,
+  alert_only refusal, add/edit/approve/dry-run, bina-approve send
+  refusal, reject scrub, expiry, recipient resolve (duplicate/hash).
