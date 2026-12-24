@@ -37,6 +37,10 @@ for line in data[:last_nl + 1].decode("utf-8", "replace").splitlines() if last_n
         continue
     alerts.append({"sender": a.get("sender", "Unknown"),
                    "preview": a.get("preview", ""),
+                   "previews": a.get("previews", []),
+                   "count": a.get("count", 1),
+                   "seen": a.get("seen", False),
+                   "note": a.get("note"),
                    "group": a.get("group")})
 if not dry:
     os.makedirs(os.path.dirname(offset_file), exist_ok=True)

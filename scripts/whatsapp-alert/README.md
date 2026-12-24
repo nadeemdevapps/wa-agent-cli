@@ -21,3 +21,16 @@ VM restart/replacement ke baad watchdog cron yehi script dobara chalata
 hai agar service band mile. Paths owner ke setup ke mutabiq hain
 (`~/workspace/whatsapp-agent/`), env vars se badle ja sakte hain
 (`WACLI_DB`, `WACLI_ALERT_QUEUE`, `WACLI_ALERT_STATE`, `WACLI_ALERT_LOG`).
+
+## Debounce (2026-12-24, owner approved)
+
+Alert foran nahi jata: aam chat 45s, important contact (Close Contact, naam
+`🫠`/`Close Contact` se pehchani jati hai, number kabhi record nahi) 15s.
+Naya message timer reset karta hai, pehle message se max 2 minute cap,
+ek chat ke kai messages ek batched alert mein jate hain. Window mein
+owner khud reply kar de to alert cancel; message parh liya ho lekin
+reply na ho to alert wording: "parh liya hai, reply pending hai".
+Pending batches state file mein rehte hain (chat sirf hash se, JID/number
+nahi), restart par recover ho jate hain. Env se badla ja sakta hai:
+`WACLI_ALERT_DEBOUNCE_SECS`, `WACLI_ALERT_IMPORTANT_DEBOUNCE_SECS`,
+`WACLI_ALERT_MAX_DEBOUNCE_SECS`, `WACLI_ALERT_IMPORTANT_NAMES`.
