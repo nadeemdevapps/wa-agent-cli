@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""WhatsApp reply pipeline: seen -> typing -> send -> paused.
+
+Jab Muse owner ki taraf se WhatsApp reply bheje to ye wrapper use hota hai
+taake sequence insaan jaisa lage:
+
+  1. seen     `wacli chats mark-read --chat <to> --receipts`
+  2. chhota pause (parhne ka waqt), phir
+  3. har bubble ke liye: `wacli presence typing --to <to>`,
+     message ki lambai ke hisaab se realistic typing duration wait,
+     `wacli send text --to <to> --message <bubble>`,
+     `wacli presence paused --to <to>`
+
+Ye auto-reply NAHI hai. Sirf tab chalao jab owner reply bhejne ka kahe —
+personal chats (Close Contact samait) mein bhi yehi rule hai.
+
+Examples:
+  whatsapp-send.py --to 1234567890 --message "ok ge" --message "kal bata deta hu"
+  printf 'pehla bubble\\ndoosra bubble\\n' | whatsapp-send.py --to 1234567890 --stdin-lines
+  whatsapp-send.py --to 1234567890 --message "test" --dry-run
+
+Notes:
+  - `presence typing/paused` sirf phone number ya JID leta hai (naam nahi),
+    is liye --to phone/JID rakho. Agar --to contact ka naam hai to
+    --presence-to mein us ka phone/JID alag se do.
+  - Typing duration: min-typing + lambai/chars-per-sec, max-typing par cap,
+    +/-20% jitter ke saath. Lambay duration mein typing indicator har
+    ~8s refresh hota hai (WhatsApp composing state expire kar deta hai).
+  - Failure policy: seen/typing/paused fail ho to warning ke saath aage
+    barhta hai (message phir bhi jata hai); --strict par send se pehle
+    ruk jata hai. Send fail ho to paused bhej kar ruk jata hai, baaki
+    bubbles nahi jate.
+  - Binary: $WACLI_BIN, warna PATH par `wacli`, warna fork ke paas wali
+    `wacli-call-test` / `dist/wacli` copy.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+TYPING_REFRESH_SECS = 8.0
+
+
+def typing_duration(text: str, *, min_secs: float, max_secs: float,
+                    chars_per_sec: float, rng: random.Random) -> float:
+    """Message lambai ke hisaab se realistic typing waqt (seconds)."""
+    base = min_secs + len(text) / chars_per_sec
+    jittered = base * rng.uniform(0.8, 1.2)
+    return max(min_secs, min(max_secs, jittered))
+
+
+def find_wacli() -> str:
+    env = os.environ.get("WACLI_BIN")
+    if env:
+        return env
+    on_path = shutil.which("wacli")
+    if on_path:
+        return on_path
+    here = Path(__file__).resolve().parent  # scripts/whatsapp-send/
+    for cand in (here / ".." / ".." / ".." / "wacli-call-test",
+                 here / ".." / ".." / "dist" / "wacli"):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand.resolve())
+    return "wacli"
+
+
+@dataclass
+class StepResult:
+    step: str
+    ok: bool
+    detail: str = ""
+    message_id: str = ""
+
+
+@dataclass
+class Pipeline:
+    wacli: str
+    to: str
+    presence_to: str
+    global_flags: list[str] = field(default_factory=list)
+    dry_run: bool = False
+    strict: bool = False
+    seen: bool = True
+    seen_pause: float = 1.0
+    min_typing: float = 1.2
+    max_typing: float = 12.0
+    chars_per_sec: float = 12.0
+    bubble_gap: float = 0.7
+    reply_to: str = ""
+    reply_to_sender: str = ""
+    rng: random.Random = field(default_factory=random.Random)
+    # Test hooks: asal subprocess/sleep ki jagah fake lag sakta hai.
+    runner: object = None   # callable(argv) -> (returncode, stdout, stderr)
+    sleeper: object = None  # callable(seconds)
+    log: object = None      # callable(str)
+    results: list[StepResult] = field(default_factory=list)
+
+    def _log(self, msg: str) -> None:
+        (self.log or (lambda m: print(m, file=sys.stderr)))(msg)
+
+    def _sleep(self, secs: float) -> None:
+        if secs <= 0:
+            return
+        if self.dry_run:
+            self._log(f"[dry-run] wait {secs:.1f}s")
+            return
+        (self.sleeper or time.sleep)(secs)
+
+    def _run(self, step: str, args: list[str]) -> StepResult:
+        argv = [self.wacli, *self.global_flags, *args]
+        if self.dry_run:
+            self._log("[dry-run] " + " ".join(_quote(a) for a in argv))
+            res = StepResult(step, True, "dry-run")
+            self.results.append(res)
+            return res
+        if self.runner is not None:
+            rc, stdout, stderr = self.runner(argv)
+        else:
+            proc = subprocess.run(argv, capture_output=True, text=True)
+            rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        msg_id = ""
+        if rc == 0 and stdout.strip():
+            try:
+                msg_id = str(json.loads(stdout).get("id", ""))
+            except (ValueError, AttributeError):
+                pass
+        detail = (stderr or stdout or "").strip().splitlines()
+        res = StepResult(step, rc == 0,
+                         detail[-1] if detail else "", msg_id)
+        self.results.append(res)
+        if not res.ok:
+            self._log(f"warning: {step} fail hua: {res.detail}")
+        return res
+
+    def _presence(self, state: str) -> StepResult:
+        return self._run(f"presence-{state}",
+                         ["presence", state, "--to", self.presence_to, "--json"])
+
+    def _wait_typing(self, secs: float) -> None:
+        """Typing duration wait karo; lamba ho to indicator refresh karo."""
+        remaining = secs
+        while remaining > TYPING_REFRESH_SECS:
+            self._sleep(TYPING_REFRESH_SECS)
+            remaining -= TYPING_REFRESH_SECS
+            self._presence("typing")  # refresh, fail ho to sirf warning
+        self._sleep(remaining)
+
+    def send(self, bubbles: list[str]) -> bool:
+        """Poora pipeline chalao. True = saare bubbles bhej diye."""
+        if self.seen:
+            res = self._run("seen", ["chats", "mark-read", "--chat", self.to,
+                                     "--receipts", "--json"])
+            if not res.ok and self.strict:
+                return False
+            self._sleep(self.seen_pause * self.rng.uniform(0.6, 1.4))
+
+        for i, text in enumerate(bubbles):
+            if i > 0:
+                self._sleep(self.bubble_gap * self.rng.uniform(0.6, 1.4))
+            typing = self._presence("typing")
+            if not typing.ok and self.strict:
+                return False
+            if typing.ok:
+                dur = typing_duration(text, min_secs=self.min_typing,
+                                      max_secs=self.max_typing,
+                                      chars_per_sec=self.chars_per_sec,
+                                      rng=self.rng)
+                self._log(f"typing {dur:.1f}s ({len(text)} chars): {text[:40]!r}")
+                self._wait_typing(dur)
+
+            args = ["send", "text", "--to", self.to, "--message", text,
+                    "--no-preview", "--json"]
+            if i == 0 and self.reply_to:
+                args += ["--reply-to", self.reply_to]
+                if self.reply_to_sender:
+                    args += ["--reply-to-sender", self.reply_to_sender]
+            sent = self._run("send", args)
+            # Send ke baad (ya fail par bhi) typing indicator band karo.
+            self._presence("paused")
+            if not sent.ok:
+                self._log(f"send fail bubble {i + 1}/{len(bubbles)} par; "
+                          "baaki bubbles nahi bheje")
+                return False
+        return True
+
+
+def _quote(a: str) -> str:
+    return a if a and all(c.isalnum() or c in "-_./@+=:" for c in a) else json.dumps(a)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        description="WhatsApp reply: seen -> typing -> send -> paused "
+                    "(sirf jab owner reply ka kahe; auto-reply nahi)")
+    p.add_argument("--to", required=True,
+                   help="recipient phone number ya JID (presence ke liye zaroori)")
+    p.add_argument("--presence-to", default="",
+                   help="typing/paused ke liye phone/JID, agar --to naam hai")
+    p.add_argument("--message", action="append", default=[],
+                   help="ek bubble; multiple bubbles ke liye repeat karo")
+    p.add_argument("--stdin-lines", action="store_true",
+                   help="stdin se ek line = ek bubble")
+    p.add_argument("--reply-to", default="", help="quote karne wale message ki ID (pehle bubble par)")
+    p.add_argument("--reply-to-sender", default="", help="quoted message ke sender ka JID")
+    p.add_argument("--no-seen", action="store_true",
+                   help="mark-read skip karo (masalan pehle se seen hai)")
+    p.add_argument("--seen-pause", type=float, default=1.0,
+                   help="seen ke baad parhne ka pause, seconds (default 1.0)")
+    p.add_argument("--min-typing", type=float, default=1.2)
+    p.add_argument("--max-typing", type=float, default=12.0,
+                   help="typing duration ki cap, seconds (default 12)")
+    p.add_argument("--chars-per-sec", type=float, default=12.0,
+                   help="typing speed (default 12 chars/sec)")
+    p.add_argument("--bubble-gap", type=float, default=0.7)
+    p.add_argument("--strict", action="store_true",
+                   help="seen/typing fail ho to message mat bhejo")
+    p.add_argument("--dry-run", action="store_true",
+                   help="commands aur durations print karo, kuch bhejo mat")
+    p.add_argument("--json", action="store_true", help="aakhir mein JSON summary")
+    p.add_argument("--store", default="", help="wacli --store passthrough")
+    p.add_argument("--account", default="", help="wacli --account passthrough")
+    p.add_argument("--seed", type=int, default=None,
+                   help="jitter seed (tests/repro ke liye)")
+    args = p.parse_args(argv)
+
+    bubbles = list(args.message)
+    if args.stdin_lines:
+        bubbles += [ln.rstrip("\n") for ln in sys.stdin if ln.strip()]
+    bubbles = [b for b in bubbles if b.strip()]
+    if not bubbles:
+        p.error("kam az kam ek --message (ya --stdin-lines) chahiye")
+    if args.min_typing < 0 or args.max_typing < args.min_typing or args.chars_per_sec <= 0:
+        p.error("typing duration settings ghalat hain")
+
+    global_flags: list[str] = []
+    if args.store:
+        global_flags += ["--store", args.store]
+    if args.account:
+        global_flags += ["--account", args.account]
+
+    pipe = Pipeline(
+        wacli=find_wacli(), to=args.to,
+        presence_to=args.presence_to or args.to,
+        global_flags=global_flags, dry_run=args.dry_run, strict=args.strict,
+        seen=not args.no_seen, seen_pause=args.seen_pause,
+        min_typing=args.min_typing, max_typing=args.max_typing,
+        chars_per_sec=args.chars_per_sec, bubble_gap=args.bubble_gap,
+        reply_to=args.reply_to, reply_to_sender=args.reply_to_sender,
+        rng=random.Random(args.seed),
+    )
+    ok = pipe.send(bubbles)
+    if args.json:
+        print(json.dumps({
+            "ok": ok, "dry_run": args.dry_run, "bubbles": len(bubbles),
+            "steps": [{"step": r.step, "ok": r.ok,
+                       **({"id": r.message_id} if r.message_id else {})}
+                      for r in pipe.results],
+        }))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

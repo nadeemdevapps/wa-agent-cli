@@ -153,6 +153,44 @@ Rules (2026-12-24, owner approved):
   `WACLI_SESSION_REVOKED_FILE` (aakhri do sirf paths hain, identity nahi).
 - Install: `scripts/whatsapp-alert/install-alert-listener.sh`.
 
+## 5. Typing indicator pipeline — `scripts/whatsapp-send/`
+
+Jab Muse owner ki taraf se reply bheje to seedha `send text` nahi —
+`whatsapp-send.py` wrapper chalata hai taake sequence insaan jaisa lage:
+**seen (`chats mark-read --receipts`) → chhota pause → typing indicator
+(`presence typing`) → message lambai ke hisaab se wait → `send text` →
+`presence paused`**. Multiple bubbles hon to har bubble se pehle alag
+typing indicator. Detail: `scripts/whatsapp-send/README.md`.
+
+```bash
+scripts/whatsapp-send/whatsapp-send.py --to 1234567890 \
+  --message "ok ge" --message "kal bata deta hu"
+printf 'pehla\ndoosra\n' | scripts/whatsapp-send/whatsapp-send.py \
+  --to 1234567890 --stdin-lines
+scripts/whatsapp-send/whatsapp-send.py --to 1234567890 \
+  --message "test" --dry-run   # commands + durations print, kuch nahi jata
+```
+
+- **Auto-reply nahi hai** — sirf jab owner reply bhejne ka kahe, personal
+  chats (Close Contact samait) mein bhi yehi rule. Alert listener is se alag hai.
+- Typing duration: `1.2s + lambai/12 chars-per-sec`, ±20% jitter, **12s
+  cap** (`--min-typing`/`--max-typing`/`--chars-per-sec`). 8s se lamba ho
+  to indicator refresh. Seen ke baad ~1s pause, bubbles ke darmiyan ~0.7s.
+- `--to` phone/JID rakho (`presence` naam nahi leta); naam ho to
+  `--presence-to` mein phone/JID do. `--reply-to` pehle bubble par quote
+  lagata hai, `--no-seen` mark-read skip karta hai.
+- Failure policy: seen/typing/paused fail ho to warning ke saath message
+  phir bhi jata hai (`--strict` par send se pehle ruk jata hai); send fail
+  ho to paused bhej kar ruk jata hai, baaki bubbles nahi jate.
+- Teeno commands sync daemon ko delegate hote hain, daemon band nahi karna
+  parta. Daemon `--presence-mode quiet` mein hai (online nahi dikhta);
+  typing delegation code mein block nahi, lekin recipient ko typing dikhna
+  pehle asal reply par live confirm hoga. Group JID par typing try hota
+  hai, live verify nahi hua.
+- Test: `cd scripts/whatsapp-send && python3 -m unittest test_whatsapp_send`
+  (simulated runner, 11 tests — sequence, har bubble par typing, failure
+  cases, duration cap; koi asal WhatsApp call nahi).
+
 ## Kahin aur clone kar ke continue karna
 
 ```bash
