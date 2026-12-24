@@ -227,6 +227,32 @@ karta hai, approve par hi typing pipeline (section 5) se jata hai.
   test_approval_queue` (simulated queue/tiers, fake recipient, pipeline
   dry-run, 8 tests — koi asal message nahi jata).
 
+## 7. Chat delete phone se bhi — `wacli chats delete`
+
+Group leave karne ke baad chat phone ki chat list mein phir bhi nazar aati
+hai. Ye command WhatsApp app-state `deleteChat` patch (regular_high,
+whatsmeow `appstate.BuildDeleteChat`) bhejti hai — bilkul waisay jaisay
+phone par chat delete karne se hota hai. Phone aur saare linked devices
+chat ko apni list se hata dete hain, aur local `wacli.db` copy bhi delete
+ho jati hai.
+
+```bash
+wacli chats delete --chat CHAT [--pick N] [--delete-media] [--json]
+```
+
+- `--chat`: naam, number ya seedha JID. JID se wo chat bhi delete hoti hai
+  jo local DB mein maujood nahi (masalan group leave + local prune ke baad
+  sirf JID bacha ho).
+- `--delete-media`: phone gallery/storage se chat ki media bhi delete karo
+  (phone par delete karte waqt wala checkbox).
+- Message range ka end "abhi" hota hai, is liye poori history cover hoti
+  hai. Ye wapas nahi aata — undo nahi hai.
+- Sync daemon chal raha ho to command usi ko delegate ho jati hai (daemon
+  same build ka hona chahiye, warna `unsupported chat state action
+  "delete"` aayega — daemon naye binary se restart karo).
+- Note: `chats cleanup` sirf local DB saaf karta hai, phone par asar nahi
+  hota. Phone se hatana ho to hamesha `chats delete` use karo.
+
 ## Kahin aur clone kar ke continue karna
 
 ```bash

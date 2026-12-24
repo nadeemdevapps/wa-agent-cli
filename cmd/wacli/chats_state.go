@@ -120,10 +120,30 @@ func newChatsMarkReadCmd(flags *rootFlags, read bool) *cobra.Command {
 	return cmd
 }
 
+func newChatsDeleteCmd(flags *rootFlags) *cobra.Command {
+	opts := chatStateOptions{}
+	var deleteMedia bool
+	cmd := &cobra.Command{
+		Use:   "delete",
+		Short: "Delete a chat on the phone and all linked devices (cannot be undone)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			delegate := chatStateDelegateRequest("delete", 0)
+			delegate.DeleteMedia = deleteMedia
+			return runChatState(flags, opts, "delete", delegate, func(ctx context.Context, a chatStateApp, jid types.JID) error {
+				return a.DeleteChat(ctx, jid, deleteMedia)
+			})
+		},
+	}
+	addChatStateFlags(cmd, &opts)
+	cmd.Flags().BoolVar(&deleteMedia, "delete-media", false, "also delete the chat's media from the phone gallery/storage")
+	return cmd
+}
+
 type chatStateApp interface {
 	ArchiveChat(context.Context, types.JID, bool) error
 	PinChat(context.Context, types.JID, bool) error
 	MuteChat(context.Context, types.JID, bool, time.Duration) error
+	DeleteChat(context.Context, types.JID, bool) error
 	MarkChatRead(context.Context, types.JID, bool) error
 	MarkChatReadThrough(context.Context, types.JID, string) error
 	MarkChatReadWithReceipts(context.Context, types.JID) (int, types.ReceiptType, error)

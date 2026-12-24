@@ -1069,6 +1069,11 @@ func (f *fakeWA) MuteChat(ctx context.Context, target types.JID, mute bool, dura
 	return nil, nil
 }
 
+func (f *fakeWA) DeleteChat(ctx context.Context, target types.JID, lastMsgTS time.Time, lastMsgKey *waCommon.MessageKey, deleteMedia bool, beforeApply func()) ([]any, error) {
+	beforeApply()
+	return nil, nil
+}
+
 func (f *fakeWA) MarkChatAsRead(ctx context.Context, target types.JID, read bool, lastMsgTS time.Time, lastMsgKey *waCommon.MessageKey, beforeApply func()) ([]any, error) {
 	f.mu.Lock()
 	f.markReadCalls = append(f.markReadCalls, fakeMarkReadCall{target: target, read: read, lastMsgTS: lastMsgTS, lastMsgKey: lastMsgKey})

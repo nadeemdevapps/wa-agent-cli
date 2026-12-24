@@ -140,6 +140,35 @@ func (a *App) MuteChat(ctx context.Context, jid types.JID, mute bool, duration t
 	})
 }
 
+// DeleteChat deletes the chat on the phone and every linked device via the
+// app-state delete-chat patch, then removes the local copy. Works for chats
+// that no longer exist locally (for example a group already left and pruned):
+// the patch only needs the JID, and the message range ends now so the whole
+// chat history is covered. This cannot be undone.
+func (a *App) DeleteChat(ctx context.Context, jid types.JID, deleteMedia bool) error {
+	release, err := a.beginChatStateWrite(ctx, appstate.WAPatchRegularHigh)
+	if err != nil {
+		return err
+	}
+	defer release()
+	chatJID := canonicalJIDString(a.canonicalStoreJID(ctx, jid))
+	_, lastKey := a.latestMessageRange(ctx, chatJID)
+	pending, err := a.beginLocalAppStateWrite(appstate.WAPatchRegularHigh)
+	if err != nil {
+		return err
+	}
+	postSendEvents, err := a.wa.DeleteChat(ctx, jid, nowUTC(), lastKey, deleteMedia, func() { pending.reserve(a) })
+	if err != nil {
+		return errors.Join(err, a.failLocalAppStateWrite(ctx, &pending, postSendEvents))
+	}
+	if !pending.reserved {
+		return fmt.Errorf("WhatsApp app state send completed without an apply boundary")
+	}
+	return a.completeLocalAppStateWrite(ctx, &pending, postSendEvents, func() error {
+		return a.db.DeleteChat(chatJID)
+	})
+}
+
 func (a *App) MarkChatRead(ctx context.Context, jid types.JID, read bool) error {
 	return a.markChatRead(ctx, jid, read, "")
 }

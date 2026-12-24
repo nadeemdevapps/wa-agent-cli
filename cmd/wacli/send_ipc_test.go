@@ -784,14 +784,35 @@ func (f *fakeDelegatedChatStateApp) MuteChat(_ context.Context, chat types.JID, 
 	return nil
 }
 
+func (f *fakeDelegatedChatStateApp) DeleteChat(_ context.Context, chat types.JID, deleteMedia bool) error {
+	f.calls <- fmt.Sprintf("delete %s %t", chat, deleteMedia)
+	return nil
+}
+
+func TestExecuteDelegatedChatStateDelete(t *testing.T) {
+	fake := &fakeDelegatedChatStateApp{calls: make(chan string, 1)}
+	resp, err := executeDelegatedChatState(context.Background(), fake, sendDelegateRequest{
+		Kind: chatStateKind, ChatStateAction: "delete", To: "120363000000000000@g.us", DeleteMedia: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || resp.Action != "delete" {
+		t.Fatalf("resp = %+v", resp)
+	}
+	if got := <-fake.calls; got != "delete 120363000000000000@g.us true" {
+		t.Fatalf("call = %q", got)
+	}
+}
+
 func TestExecuteDelegatedChatStateRejectsUnknownActionBeforeAppUse(t *testing.T) {
 	fake := &fakeDelegatedChatStateApp{calls: make(chan string, 1)}
 	_, err := executeDelegatedChatState(context.Background(), fake, sendDelegateRequest{
 		Kind:            chatStateKind,
-		ChatStateAction: "delete",
+		ChatStateAction: "explode",
 		To:              "123@s.whatsapp.net",
 	})
-	if err == nil || !strings.Contains(err.Error(), `unsupported chat state action "delete"`) {
+	if err == nil || !strings.Contains(err.Error(), `unsupported chat state action "explode"`) {
 		t.Fatalf("error = %v, want unsupported action", err)
 	}
 	select {

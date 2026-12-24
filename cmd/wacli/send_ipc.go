@@ -88,6 +88,7 @@ type sendDelegateRequest struct {
 	AccountWide          bool     `json:"account_wide,omitempty"`
 	Phonebook            bool     `json:"phonebook,omitempty"`
 	ChatStateAction      string   `json:"chat_state_action,omitempty"`
+	DeleteMedia          bool     `json:"delete_media,omitempty"`
 	MuteDurationMS       int64    `json:"mute_duration_ms,omitempty"`
 	Users                []string `json:"users,omitempty"`
 	GroupAnnounceOnly    bool     `json:"group_announce_only,omitempty"`
@@ -587,6 +588,7 @@ type delegatedChatStateApp interface {
 	ArchiveChat(context.Context, types.JID, bool) error
 	PinChat(context.Context, types.JID, bool) error
 	MuteChat(context.Context, types.JID, bool, time.Duration) error
+	DeleteChat(context.Context, types.JID, bool) error
 }
 
 func executeDelegatedChatState(ctx context.Context, a delegatedChatStateApp, req sendDelegateRequest) (sendDelegateResponse, error) {
@@ -598,6 +600,8 @@ func executeDelegatedChatState(ctx context.Context, a delegatedChatStateApp, req
 		run = func(jid types.JID) error { return a.PinChat(ctx, jid, req.ChatStateAction == "pin") }
 	case "mute":
 		run = func(jid types.JID) error { return a.MuteChat(ctx, jid, true, millisDuration(req.MuteDurationMS, 0)) }
+	case "delete":
+		run = func(jid types.JID) error { return a.DeleteChat(ctx, jid, req.DeleteMedia) }
 	case "unmute":
 		run = func(jid types.JID) error { return a.MuteChat(ctx, jid, false, 0) }
 	default:

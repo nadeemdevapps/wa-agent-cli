@@ -63,6 +63,14 @@ func (c *Client) MuteChat(ctx context.Context, target types.JID, mute bool, dura
 	return c.sendAppStateWithBoundary(ctx, appstate.BuildMute(target, mute, duration), beforeApply)
 }
 
+// DeleteChat sends the app-state delete-chat patch (regular_high). The phone
+// and other linked devices remove the chat from their chat list, exactly as
+// when the chat is deleted on the phone itself. lastMsgTS bounds the deleted
+// message range; pass now to cover the whole chat.
+func (c *Client) DeleteChat(ctx context.Context, target types.JID, lastMsgTS time.Time, lastMsgKey *waCommon.MessageKey, deleteMedia bool, beforeApply func()) ([]any, error) {
+	return c.sendAppStateWithBoundary(ctx, appstate.BuildDeleteChat(target, lastMsgTS, lastMsgKey, deleteMedia), beforeApply)
+}
+
 func (c *Client) MarkChatAsRead(ctx context.Context, target types.JID, read bool, lastMsgTS time.Time, lastMsgKey *waCommon.MessageKey, beforeApply func()) ([]any, error) {
 	return c.sendAppStateWithBoundary(ctx, appstate.BuildMarkChatAsRead(target, read, lastMsgTS, lastMsgKey), beforeApply)
 }

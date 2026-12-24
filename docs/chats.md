@@ -17,6 +17,7 @@ wacli chats mute --chat CHAT [--duration DURATION] [--pick N]
 wacli chats unmute --chat CHAT [--pick N]
 wacli chats mark-read --chat CHAT [--pick N] [--through-message-id ID] [--receipts]
 wacli chats mark-unread --chat CHAT [--pick N]
+wacli chats delete --chat CHAT [--pick N] [--delete-media]
 wacli chats cleanup [--days N] [--jid JID] [--dry-run] [--confirm]
 ```
 
