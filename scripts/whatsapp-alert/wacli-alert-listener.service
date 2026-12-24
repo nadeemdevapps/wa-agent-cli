@@ -1,0 +1,17 @@
+[Unit]
+Description=wacli WhatsApp real-time incoming message alert listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=/home/hatch
+WorkingDirectory=/home/hatch/workspace/whatsapp-agent
+ExecStart=/usr/bin/python3 /home/hatch/workspace/whatsapp-agent/wacli-alert-listener.py
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

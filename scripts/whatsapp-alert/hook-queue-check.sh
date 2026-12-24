@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HATCH_HOOK_RUNTIME"
+
+QUEUE="$HOME/workspace/whatsapp-agent/alerts/queue.jsonl"
+OFFSET_FILE="$HATCH_HOOK_STATE_DIR/queue-offset"
+
+if [ ! -f "$QUEUE" ]; then
+  silent "queue file nahi hai, koi naya message nahi" '{}'
+  exit 0
+fi
+
+python3 - "$QUEUE" "$OFFSET_FILE" "${HATCH_HOOK_DRY_RUN:-0}" <<'PY' > "$HATCH_HOOK_STATE_DIR/.decision.json"
+import json, os, sys
+queue, offset_file, dry = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+size = os.path.getsize(queue)
+try:
+    offset = int(open(offset_file).read().strip())
+except Exception:
+    offset = size  # offset gayab/corrupt: purani history dobara alert na ho
+if offset > size:
+    offset = size
+alerts = []
+with open(queue, "rb") as f:
+    f.seek(offset)
+    data = f.read()
+# Sirf mukammal lines consume karo; partial line agli poll ke liye chhor do.
+last_nl = data.rfind(b"\n")
+consumed = offset + last_nl + 1 if last_nl >= 0 else offset
+for line in data[:last_nl + 1].decode("utf-8", "replace").splitlines() if last_nl >= 0 else []:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        a = json.loads(line)
+    except ValueError:
+        continue
+    alerts.append({"sender": a.get("sender", "Unknown"),
+                   "preview": a.get("preview", ""),
+                   "group": a.get("group")})
+if not dry:
+    os.makedirs(os.path.dirname(offset_file), exist_ok=True)
+    # Queue truncate kar do taake previews plaintext pari na rahein,
+    # lekin sirf tab jab darmiyan mein naya data na aya ho.
+    if os.path.getsize(queue) == size and consumed == size:
+        with open(queue, "w"):
+            pass
+        consumed = 0
+    with open(offset_file, "w") as f:
+        f.write(str(consumed))
+print(json.dumps({"count": len(alerts), "alerts": alerts[:20],
+                  "more": max(0, len(alerts) - 20)}))
+PY
+
+COUNT=$(jq -r '.count' "$HATCH_HOOK_STATE_DIR/.decision.json")
+if [ "$COUNT" -gt 0 ]; then
+  wake "WhatsApp par $COUNT naya message aya hai" "$(cat "$HATCH_HOOK_STATE_DIR/.decision.json")"
+else
+  silent "koi naya WhatsApp message nahi" '{}'
+fi
