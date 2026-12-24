@@ -1,0 +1,23 @@
+[Unit]
+Description=wacli WhatsApp sync daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=/home/hatch
+Environment=https_proxy=http://hatch-egress-proxy:3128
+Environment=http_proxy=http://hatch-egress-proxy:3128
+Environment=HTTPS_PROXY=http://hatch-egress-proxy:3128
+Environment=HTTP_PROXY=http://hatch-egress-proxy:3128
+Environment=no_proxy=localhost,127.0.0.1
+Environment=NO_PROXY=localhost,127.0.0.1
+Environment=SSL_CERT_FILE=/run/hatch/egress-tls/ca-bundle.pem
+ExecStart=/home/hatch/workspace/whatsapp-agent/wacli-sync-daemon.sh run
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

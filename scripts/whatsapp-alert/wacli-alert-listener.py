@@ -11,8 +11,12 @@ Debounce (owner approved, 2026-12-24):
 - Aam chat 45s, important contact (Close Contact) 15s. Naya message timer reset
   karta hai, lekin pehle message se max 2 minute cap.
 - Window ke doran owner khud reply kar de to alert cancel (khamoshi).
-- Message parh liya ho (unread_count=0) lekin reply na ho to alert phir
-  bhi jata hai, wording: "parh liya hai, reply pending hai".
+- Message window ke andar seen ho jaye to alert bilkul cancel
+  (owner, 2026-12-24; purani "parh liya, reply pending" wording khatam).
+- Quote-reply mein sirf asal reply text alert hota hai; quote (owner ka
+  apna message) alag "quoted" field mein jata hai. DB ka display_text
+  quote mila kar deta hai ("> quoted\nreply"), is liye text field asal hai.
+- Alert mein message ka waqt (PKT) shamil hota hai.
 - Ek chat ke kai messages ek hi batched alert mein jate hain.
 - Pending batches state file mein rehte hain, restart par recover hote
   hain. State/queue mein phone number/JID NAHI — chat sirf hash se pehchani
@@ -41,7 +45,6 @@ MAX_DEBOUNCE_SECS = float(os.environ.get("WACLI_ALERT_MAX_DEBOUNCE_SECS", "120")
 IMPORTANT_NAMES = [s.strip() for s in
                    os.environ.get("WACLI_ALERT_IMPORTANT_NAMES", "🫠,Close Contact").split(",")
                    if s.strip()]
-SEEN_NOTE = "parh liya hai, reply pending hai"
 
 
 def log(msg):
@@ -80,13 +83,50 @@ def save_state(state):
     os.replace(tmp, STATE)
 
 
+def _clean(text):
+    text = " ".join((text or "").split())
+    return text[:120] + ("…" if len(text) > 120 else "")
+
+
 def preview(row):
-    text = (row["display_text"] or row["text"] or row["media_caption"] or "").strip()
+    """Asal reply text. display_text quote mila kar deta hai
+    ("> owner ka message\nasal reply"), is liye text field pehle."""
+    text = (row["text"] or row["media_caption"] or "").strip()
+    if not text and row["media_type"]:
+        return f"[{row['media_type']}]"
+    if not text:
+        disp = (row["display_text"] or "").strip()
+        if disp.startswith(">") and "\n" in disp:
+            disp = disp.rsplit("\n", 1)[1].strip()  # quote hatao, asal aakhri line
+        text = disp
     if not text:
         mt = row["media_type"]
         text = f"[{mt}]" if mt else "[message]"
-    text = " ".join(text.split())
-    return text[:120] + ("…" if len(text) > 120 else "")
+    return _clean(text)
+
+
+def quoted_preview(row):
+    """Quote kiya gaya (aam tor par owner ka apna) message, alag field."""
+    disp = (row["display_text"] or "").strip()
+    if row["quoted_msg_id"] and disp.startswith(">"):
+        q = disp[1:].split("\n", 1)[0].strip()
+        if q and q not in ("message", "(message)"):
+            return _clean(q)
+    return None
+
+
+def time_pkt(ts):
+    if not ts:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        from datetime import datetime
+        return datetime.fromtimestamp(ts, ZoneInfo("Asia/Karachi")).strftime("%H:%M PKT")
+    except Exception:
+        try:
+            return time.strftime("%H:%M PKT", time.gmtime(ts + 5 * 3600))
+        except Exception:
+            return None
 
 
 def mentioned(conn, chat_jid, msg_id):
@@ -132,7 +172,7 @@ def scan(conn, state, now=None):
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
         """SELECT rowid, chat_jid, chat_name, msg_id, sender_name, ts, from_me,
-                  text, display_text, media_type, media_caption, reaction_emoji,
+                  text, display_text, quoted_msg_id, media_type, media_caption, reaction_emoji,
                   revoked, deleted_for_me
            FROM messages
            WHERE rowid > ?
@@ -161,8 +201,10 @@ def scan(conn, state, now=None):
             continue
         if jid.endswith(("@newsletter", "@bot", "@broadcast")):
             continue
-        if row["reaction_emoji"] and not (row["text"] or row["display_text"]):
-            continue  # sirf reaction, alert noise hai
+        if row["reaction_emoji"]:
+            continue  # reaction alert noise hai (display_text synthesize hota hai)
+        if row["revoked"] or row["deleted_for_me"]:
+            continue  # deleted message ka body alert na ho
         if row["ts"] and row["ts"] < now - MAX_AGE_SECS:
             continue  # history backfill purana message, naya nahi
         if row["msg_id"] in state.get("_seen", []):
@@ -179,13 +221,14 @@ def scan(conn, state, now=None):
         if p is None:
             p = {"sender": sender,
                  "group": row["chat_name"] if is_group else None,
-                 "previews": [], "msg_ids": [], "count": 0,
+                 "previews": [], "quoted": None, "msg_ids": [], "count": 0,
                  "first_rowid": row["rowid"], "last_rowid": row["rowid"],
                  "first_seen_wall": now, "ts": row["ts"],
                  "important": important, "deadline": now + wait}
             pending[key] = p
         p["sender"] = sender
         p["previews"] = (p["previews"] + [preview(row)])[-5:]
+        p["quoted"] = quoted_preview(row)
         p["msg_ids"] = (p["msg_ids"] + [row["msg_id"]])[-20:]
         p["count"] += 1
         p["last_rowid"] = row["rowid"]
@@ -232,7 +275,7 @@ def flush_due(conn, state, now=None):
                 log(f"alert cancel final check par (reply ho gaya): {p['sender']}")
                 continue
             chat = conn.execute(
-                "SELECT unread_count, read_through_rowid, unread FROM chats WHERE jid=?",
+                "SELECT unread_count, read_through_rowid, unread, read_through_ts FROM chats WHERE jid=?",
                 (jid,)).fetchone()
         else:
             chat = None
@@ -240,17 +283,25 @@ def flush_due(conn, state, now=None):
         # kare, ya unread_count aur manual-unread marker dono 0 hon aur
         # read-through kabhi set hua ho (warna count=0 history/delayed
         # delivery par bhi ho sakta hai jab parha nahi gaya).
+        # Sirf pakki nishani: read-through is batch ko cover kare.
+        # unread_count=0 akela kaafi nahi (delayed/history import par bhi
+        # 0 ho sakta hai jab parha nahi gaya) — false-cancel ka risk.
         seen = bool(chat and ((chat[1] or 0) >= p["last_rowid"]
-                              or ((chat[0] or 0) == 0 and (chat[2] or 0) == 0
-                                  and (chat[1] or 0) > 0)))
+                              or (p["ts"] and (chat[3] or 0) >= p["ts"]
+                                  and (chat[0] or 0) == 0)))
+        if seen:
+            # owner ne window ke andar parh liya: alert bilkul cancel.
+            log(f"alert cancel (seen ho gaya): {p['sender']}")
+            continue
         alerts.append({
             "ts": p["ts"],
+            "time_pkt": time_pkt(p["ts"]),
             "sender": p["sender"],
             "preview": p["previews"][-1] if p["previews"] else "[message]",
             "previews": p["previews"],
+            "quoted": p.get("quoted"),
             "count": p["count"],
-            "seen": seen,
-            "note": SEEN_NOTE if seen else None,
+            "seen": False,
             "group": p["group"],
             "msg_id": p["msg_ids"][-1] if p["msg_ids"] else None,
         })

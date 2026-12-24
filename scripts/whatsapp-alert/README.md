@@ -28,8 +28,10 @@ Alert foran nahi jata: aam chat 45s, important contact (Close Contact, naam
 `🫠`/`Close Contact` se pehchani jati hai, number kabhi record nahi) 15s.
 Naya message timer reset karta hai, pehle message se max 2 minute cap,
 ek chat ke kai messages ek batched alert mein jate hain. Window mein
-owner khud reply kar de to alert cancel; message parh liya ho lekin
-reply na ho to alert wording: "parh liya hai, reply pending hai".
+owner khud reply kar de ya message seen kar le to alert bilkul cancel.
+Quote-reply mein sirf asal reply text alert hota hai, quote alag
+`quoted` field mein jata hai (DB `display_text` quote mila kar deta hai).
+Alert mein message ka waqt `time_pkt` bhi shamil hota hai.
 Pending batches state file mein rehte hain (chat sirf hash se, JID/number
 nahi), restart par recover ho jate hain. Env se badla ja sakta hai:
 `WACLI_ALERT_DEBOUNCE_SECS`, `WACLI_ALERT_IMPORTANT_DEBOUNCE_SECS`,

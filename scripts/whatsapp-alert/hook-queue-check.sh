@@ -39,8 +39,9 @@ for line in data[:last_nl + 1].decode("utf-8", "replace").splitlines() if last_n
                    "preview": a.get("preview", ""),
                    "previews": a.get("previews", []),
                    "count": a.get("count", 1),
-                   "seen": a.get("seen", False),
-                   "note": a.get("note"),
+                   "quoted": a.get("quoted"),
+                   "time_pkt": a.get("time_pkt"),
+                   "ts": a.get("ts"),
                    "group": a.get("group")})
 if not dry:
     os.makedirs(os.path.dirname(offset_file), exist_ok=True)

@@ -1,0 +1,161 @@
+# Fork features (nadeemdevapps/wacli-call)
+
+Ye fork upstream [openclaw/wacli](https://github.com/openclaw/wacli) par
+based hai. Upstream se jo extra features add hue hain, un ki mukammal
+documentation yahan hai taake repo kahin aur clone kar ke kaam wahi se
+continue ho sake. Har feature ki detail us ki apni doc mein bhi hai.
+
+> **Privacy/security:** Session files (`~/.local/state/wacli/` —
+> `session.db`, `wacli.db`, LOCK, HEARTBEAT) account login ke barabar
+> hain. Ye kabhi git, backup ya shared folder mein nahi jani chahiye.
+> Repo mein koi secret, session ya phone number nahi hai. Unofficial
+> linked-device use par WhatsApp ban ka risk real hai, kabhi zero nahi —
+> bulk/cold/spam behaviour se bacho.
+
+## 1. Missed call — `wacli call`
+
+1:1 WhatsApp voice call lagata hai vendored meowcaller stack se
+(`internal/meowcaller`, MIT). Mic/speaker nahi hai, audio nahi jata —
+ring/signaling ke liye hai (missed-call purpose). Detail: [call.md](call.md),
+history: [calls.md](calls.md).
+
+```bash
+wacli call <number> [--ring-seconds 20] [--hangup-on-answer=true] [--json]
+```
+
+- `--ring-seconds` (default 20, max 300): jawab na aye to itni dair ring
+  kar ke kaat do. Chhoti value (5–8s) missed-call loops ke liye.
+- `--hangup-on-answer` (default true): uthate hi kaat do.
+- Store lock chahiye — pehle `sync --follow` daemon roko, call ke baad
+  daemon dobara start kar ke `connected` verify karo.
+- Outcomes: `answered`, `timeout`, `ended`, `interrupted`. `--json` par
+  har event NDJSON.
+- Hadd: sandbox mein UDP blocked hai, is liye answered call "connecting"
+  par rehti hai, audio nahi hota. Ring asal phone par jati hai.
+- Repeated missed calls ban risk barhati hain — count/timing soch kar.
+
+## 2. Batch send — `wacli send batch`
+
+Ek hi connection par ek recipient ko bohat saare text messages.
+Detail: [send.md](send.md).
+
+```bash
+wacli send batch --to RECIPIENT [--file PATH] [--interval 1s] \
+  [--no-confirm] [--validate-at-end] [--validate-wait 15s] [--preview]
+printf 'hi\nhi\n' | wacli send batch --to 1234567890 --interval 1s
+```
+
+- Messages `--file` se ya stdin se, ek line = ek message, blank lines
+  ignore. Cap 5 MiB / 1,000 messages, `--interval` default 1s, min 100ms.
+- Default mode: har message ki WhatsApp confirmation ka wait (takreeban
+  3s/message pace ho sakta hai), failure par batch ruk jata hai aur sent
+  count report hota hai.
+- `--no-confirm`: confirmation wait kiye baghair interval par dispatch
+  (100–1,000 loops ke liye), max 32 in-flight, failures aakhir mein list.
+  Server phir bhi pace/reject kar sakta hai.
+- `--validate-at-end`: aakhir mein accepted/delivered/read/pending/failed
+  report (`--validate-wait` default 15s).
+- Sync daemon chal raha ho to batch usi process ko delegate ho jata hai
+  (daemon same build ka hona chahiye `--no-confirm`/`--validate-at-end`
+  ke liye).
+
+## 3. Sync daemon — `scripts/whatsapp-daemon/`
+
+Real-time sync ke liye ek always-running `sync --follow` process poore
+account ke liye (per-chat nahi). `sync --once` 30s khamoshi par nikal
+jata hai aur backlog late aye to purana data "synced" keh deta hai —
+daemon is maslay ka hal hai.
+
+Files: `wacli-sync-daemon.sh` (supervisor), `wacli-sync.service`
+(systemd unit), `install-sync-service.sh` (unit install + enable + start).
+
+```bash
+scripts/whatsapp-daemon/wacli-sync-daemon.sh start|stop|restart|status|health|logs
+scripts/whatsapp-daemon/install-sync-service.sh   # systemd se hamesha-on
+```
+
+- Supervisor sync child ko auto-restart karta hai, heartbeat file
+  (`~/.local/state/wacli/HEARTBEAT`) fresh rehti hai; `status` pid,
+  child, heartbeat aur log tail dikhata hai.
+- VM/machine restart (takreeban har 30 minute observed) ke baad systemd
+  service (`Restart=always`) daemon dobara utha deti hai. Watchdog cron
+  har 30 minute health check kar ke band mile to restart + `connected`
+  verify karta hai, healthy ho to khamosh.
+- Env overrides: `WACLI_BIN`, `WACLI_STORE_DIR`, `WACLI_SYNC_PRESENCE`
+  (normal|quiet), `WACLI_SYNC_STALE_THRESHOLD`, `WACLI_SYNC_LOG`.
+- Session revoke ho jaye (phone se logout) to daemon fail-loop nahi
+  chalata; dobara pair karna parta hai:
+  `wacli auth logout` phir `wacli auth --phone <number>` aur phone par
+  WhatsApp > Linked Devices > Link with phone number mein code daalo.
+- Phone par WhatsApp har 14 din mein ek dafa khulna chahiye, warna
+  linked device disconnect ho jata hai.
+
+## 4. Real-time message alert — `scripts/whatsapp-alert/`
+
+Naya incoming message aye to agent ko seconds mein khabar mile.
+Detail: `scripts/whatsapp-alert/README.md`.
+
+Do hisse hain:
+
+1. **`wacli-alert-listener.py`** (systemd service) — sync events mein
+   message event nahi aata, is liye listener `wacli.db-wal` ki tabdeeli
+   par jaagta hai, naye incoming DM pending batch mein rakhta hai, aur
+   debounce ke baad `alerts/queue.jsonl` mein alert daalta hai
+   (sender name + short preview; number/JID kabhi nahi, chat hash se).
+2. **Hook** (`hook-queue-check.sh`) — har 5 second queue check karta hai,
+   naya alert ho to agent jaag kar chat mein alert deta hai.
+
+Rules (2026-12-24, owner approved):
+
+- **Debounce:** aam chat 45s, important contact 15s. Naya message timer
+  reset, pehle message se max 2 minute cap, kai messages ek batched alert.
+- **Reply/seen cancel:** window ke andar khud reply kar do ya message
+  seen kar lo to alert bilkul cancel — koi "parh liya, reply pending"
+  wording nahi.
+- **Quote fix:** quote-reply mein sirf asal reply text alert hota hai.
+  DB ka `display_text` quote mila kar deta hai (`"> quoted\nreply"`),
+  asal reply `text` field mein hai; quote alag `quoted` field mein jata
+  hai taake alert mein wazeh ho "aap ke ... ke jawab mein".
+- **Timestamp:** alert mein message ka waqt `time_pkt` (Asia/Karachi).
+- Reactions, revoked/deleted, groups (mention ke baghair),
+  newsletters/bot/status ignore. Purana backlog alert nahi hota.
+- Alert only — kisi ko auto-reply nahi, chat seen nahi hoti.
+- Env: `WACLI_DB`, `WACLI_ALERT_QUEUE`, `WACLI_ALERT_STATE`,
+  `WACLI_ALERT_LOG`, `WACLI_ALERT_DEBOUNCE_SECS`,
+  `WACLI_ALERT_IMPORTANT_DEBOUNCE_SECS`, `WACLI_ALERT_MAX_DEBOUNCE_SECS`,
+  `WACLI_ALERT_IMPORTANT_NAMES`.
+- Install: `scripts/whatsapp-alert/install-alert-listener.sh`.
+
+## Kahin aur clone kar ke continue karna
+
+```bash
+git clone https://github.com/nadeemdevapps/wacli-call.git
+cd wacli-call
+git remote add upstream https://github.com/openclaw/wacli.git  # updates ke liye
+pnpm build            # binary dist/wacli (sqlite_fts5 tag ke saath)
+./dist/wacli auth --phone <apna-number>   # pair karo, code phone mein daalo
+```
+
+Phir:
+
+1. Sync daemon: `scripts/whatsapp-daemon/wacli-sync-daemon.sh start`
+   (binary path `WACLI_BIN` se set karo agar `wacli-call-test` naam ki
+   copy nahi hai). Hamesha-on chahiye to `wacli-sync.service` mein paths
+   badal kar `install-sync-service.sh` chalao.
+2. Alert listener: paths/env set kar ke
+   `scripts/whatsapp-alert/install-alert-listener.sh`, aur hook script
+   apne agent/hook system mein lagao.
+3. Verify: daemon `status` mein heartbeat fresh + log mein `connected`;
+   test message par debounce ke baad queue mein alert.
+
+Upstream updates: `git fetch upstream && git merge upstream/main`
+(conflicts aam tor par `internal/meowcaller` vendoring aur
+`scripts/whatsapp-*` ke bahar kam hote hain). Meowcaller bhi vendored
+hai, us ke updates alag se vendor karne parte hain (`VENDORED.md` dekho).
+
+## Tests / CI
+
+- Go tests: `pnpm test`; lint: `pnpm lint`; deadcode check vendored
+  meowcaller ko exclude karta hai (`.github/workflows` dekho).
+- Alert listener simulated DB se test hota hai: quote-reply par preview
+  sirf asal reply + `quoted` alag + `time_pkt`; seen chat ka alert cancel.
