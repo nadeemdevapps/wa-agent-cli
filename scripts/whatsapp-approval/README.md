@@ -28,6 +28,13 @@ wake honay wala main-chat agent banata hai; hook prompt mein ye flow
 likha hota hai (neeche template). Isi liye draft ki quality agent par
 hai, script par nahi — script sirf queue, tier aur status sambhalta hai.
 
+**Timing-context rule (owner, 2026-12-24):** draft banatay waqt last
+interaction ka waqt note rakho. Gap ke baad naya message aaye to zaroori
+nahi ke wo purani baat ka continuation ho — nayi conversation bhi ho
+sakti hai. Draft usay purani baat se zabardasti na joray; time gap ka
+khayal rakho aur salam/haal se nayi guftagu ki tarah treat karo, jab tak
+message khud purani baat ka hawala na de.
+
 ## Contact tiers — `tiers.json`
 
 Owner ke setup mein `~/workspace/whatsapp-agent/tiers.json`
