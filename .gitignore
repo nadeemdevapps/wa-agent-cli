@@ -66,3 +66,4 @@ HEARTBEAT
 .send.sock
 config.yaml
 **/media/
+__pycache__/
