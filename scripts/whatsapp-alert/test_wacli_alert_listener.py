@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Alert listener simulated-DB tests (group mention/quote + session band).
+
+Chalao:  cd scripts/whatsapp-alert && python3 -m unittest test_wacli_alert_listener
+Koi asal WhatsApp/DB nahi chhoota; numbers sab fake (1555...) hain.
+"""
+import importlib.util
+import json
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location(
+    "wacli_alert_listener", os.path.join(HERE, "wacli-alert-listener.py"))
+listener = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(listener)
+
+OWN_PN = "15550000001@s.whatsapp.net"   # fake
+OWN_LID = "15550000002@lid"             # fake
+OTHER = "15550000003@s.whatsapp.net"    # fake
+GROUP = "15550000004@g.us"              # fake
+NOW = 1_800_000_000.0
+
+
+class ListenerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        listener.DB = os.path.join(d, "wacli.db")
+        listener.SESSION_DB = os.path.join(d, "session.db")
+        listener.SESSION_REVOKED_FILE = os.path.join(d, "SESSION_REVOKED")
+        listener.QUEUE = os.path.join(d, "alerts", "queue.jsonl")
+        listener.STATE = os.path.join(d, "alerts", "listener-state.json")
+        listener.LOG = os.path.join(d, "logs", "listener.log")
+        listener._reset_own_cache()
+        self.conn = sqlite3.connect(listener.DB)
+        self.conn.executescript("""
+            CREATE TABLE messages (
+                rowid INTEGER PRIMARY KEY, chat_jid TEXT, chat_name TEXT,
+                msg_id TEXT, sender_jid TEXT, sender_name TEXT, ts INTEGER,
+                from_me INTEGER, text TEXT, display_text TEXT,
+                quoted_msg_id TEXT, quoted_sender_jid TEXT,
+                media_type TEXT, media_caption TEXT, reaction_emoji TEXT,
+                revoked INTEGER DEFAULT 0, deleted_for_me INTEGER DEFAULT 0);
+            CREATE TABLE chats (
+                jid TEXT PRIMARY KEY, unread_count INTEGER, unread INTEGER,
+                read_through_rowid INTEGER, read_through_ts INTEGER);
+            CREATE TABLE message_mentions (
+                chat_jid TEXT, msg_id TEXT, jids TEXT,
+                PRIMARY KEY (chat_jid, msg_id));
+        """)
+        sconn = sqlite3.connect(listener.SESSION_DB)
+        sconn.execute("CREATE TABLE whatsmeow_device (jid TEXT, lid TEXT)")
+        # Device suffix ke saath, jaisa asal session.db mein hota hai.
+        sconn.execute("INSERT INTO whatsmeow_device VALUES (?, ?)",
+                      ("15550000001:4@s.whatsapp.net", OWN_LID))
+        sconn.commit()
+        sconn.close()
+        self.state = {"watermark_rowid": 0, "started_at": int(NOW),
+                      "pending": {}}
+        self.rowid = 0
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def add(self, chat=GROUP, chat_name="Test Group", sender="Ali",
+            text="hello", from_me=0, quoted_msg_id=None,
+            quoted_sender_jid=None, display_text=None, mentions=None,
+            ts=None):
+        self.rowid += 1
+        msg_id = f"m{self.rowid}"
+        self.conn.execute(
+            "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (self.rowid, chat, chat_name, msg_id,
+             OWN_PN if from_me else OTHER, sender, int(ts or NOW), from_me,
+             text, display_text if display_text is not None else text,
+             quoted_msg_id, quoted_sender_jid, None, None, None, 0, 0))
+        if mentions is not None:
+            self.conn.execute("INSERT INTO message_mentions VALUES (?,?,?)",
+                              (chat, msg_id, json.dumps(mentions)))
+        self.conn.commit()
+        return msg_id
+
+    def scan_flush(self, now=NOW):
+        listener.scan(self.conn, self.state, now=now)
+        return listener.flush_due(self.conn, self.state, now=now + 10_000)
+
+    def queue(self):
+        try:
+            with open(listener.QUEUE) as f:
+                return [json.loads(line) for line in f if line.strip()]
+        except OSError:
+            return []
+
+    # --- group mention / quote-reply ---
+
+    def test_group_ordinary_message_no_alert(self):
+        self.add(text="aam group message")
+        self.add(text="kisi aur ko mention", mentions=[OTHER])
+        self.assertEqual(self.scan_flush(), 0)
+        self.assertEqual(self.queue(), [])
+
+    def test_group_mention_pn_alerts_and_scrubs_number(self):
+        self.add(text="@15550000001 ye dekho", mentions=[OWN_PN])
+        self.assertEqual(self.scan_flush(), 1)
+        (a,) = self.queue()
+        self.assertEqual(a["type"], "message")
+        self.assertEqual(a["group"], "Test Group")
+        self.assertTrue(a["mention"])
+        self.assertFalse(a["quote_reply"])
+        self.assertEqual(a["reasons"], ["mention"])
+        self.assertIn("@owner", a["preview"])
+        self.assertNotIn("15550000001", json.dumps(a))
+        self.assertTrue(a["time_pkt"].endswith("PKT"))
+
+    def test_group_mention_lid_alerts(self):
+        self.add(text="@15550000002 lid mention", mentions=[OWN_LID])
+        self.assertEqual(self.scan_flush(), 1)
+        self.assertTrue(self.queue()[0]["mention"])
+
+    def test_group_quote_reply_by_quoted_sender(self):
+        self.add(text="jawab", quoted_msg_id="old1",
+                 quoted_sender_jid=OWN_PN,
+                 display_text="> mera purana message\njawab")
+        self.assertEqual(self.scan_flush(), 1)
+        (a,) = self.queue()
+        self.assertTrue(a["quote_reply"])
+        self.assertEqual(a["preview"], "jawab")
+        self.assertEqual(a["quoted"], "mera purana message")
+
+    def test_group_quote_reply_by_own_message_match(self):
+        own_msg = self.add(text="mera message", from_me=1)
+        # quoted_sender khaali/other ho tab bhi from_me match kaafi hai.
+        self.add(text="us ka jawab", quoted_msg_id=own_msg,
+                 quoted_sender_jid=None)
+        self.assertEqual(self.scan_flush(), 1)
+        self.assertTrue(self.queue()[0]["quote_reply"])
+
+    def test_group_quote_to_other_no_alert(self):
+        self.add(text="jawab", quoted_msg_id="old9",
+                 quoted_sender_jid=OTHER)
+        self.assertEqual(self.scan_flush(), 0)
+
+    def test_group_mentions_batch_and_reply_cancels(self):
+        self.add(text="@15550000001 ek", mentions=[OWN_PN])
+        self.add(text="@15550000001 do", mentions=[OWN_PN])
+        listener.scan(self.conn, self.state, now=NOW)
+        self.assertEqual(listener.flush_due(self.conn, self.state,
+                                            now=NOW + 10_000), 1)
+        self.assertEqual(self.queue()[0]["count"], 2)
+
+        self.add(text="@15550000001 phir", mentions=[OWN_PN])
+        listener.scan(self.conn, self.state, now=NOW + 20_000)
+        self.add(text="mera reply", from_me=1, ts=NOW + 20_010)
+        listener.scan(self.conn, self.state, now=NOW + 20_010)
+        self.assertEqual(listener.flush_due(self.conn, self.state,
+                                            now=NOW + 30_000), 0)
+        self.assertEqual(len(self.queue()), 1)  # sirf pehla batched alert
+
+    def test_group_seen_cancels(self):
+        self.add(text="@15550000001 dekho", mentions=[OWN_PN])
+        listener.scan(self.conn, self.state, now=NOW)
+        self.conn.execute("INSERT INTO chats VALUES (?,?,?,?,?)",
+                          (GROUP, 0, 0, self.rowid, int(NOW)))
+        self.conn.commit()
+        self.assertEqual(listener.flush_due(self.conn, self.state,
+                                            now=NOW + 10_000), 0)
+        self.assertEqual(self.queue(), [])
+
+    def test_dm_still_alerts(self):
+        self.add(chat=OTHER, chat_name="Ali", text="dm hello")
+        self.assertEqual(self.scan_flush(), 1)
+        self.assertIsNone(self.queue()[0]["group"])
+
+    def test_own_identity_fallback_from_messages(self):
+        os.remove(listener.SESSION_DB)
+        listener._reset_own_cache()
+        self.add(chat=OTHER, chat_name="Ali", text="mera dm", from_me=1)
+        self.add(text="@15550000001 mention", mentions=[OWN_PN])
+        self.assertEqual(self.scan_flush(), 1)
+        self.assertTrue(self.queue()[0]["mention"])
+
+    # --- session band / revoke ---
+
+    def write_marker(self, recorded="2026-12-24T13:00:00+00:00"):
+        with open(listener.SESSION_REVOKED_FILE, "w") as f:
+            f.write(f"reason=logged_out\nrecorded_at={recorded}\n")
+
+    def test_session_revoked_alert_once_dedupe_and_reset(self):
+        self.assertFalse(listener.check_session_revoked(self.state, now=NOW))
+        self.write_marker()
+        self.assertTrue(listener.check_session_revoked(self.state, now=NOW))
+        (a,) = self.queue()
+        self.assertEqual(a["type"], "session_revoked")
+        self.assertIn("session band ho gaya hai, re-pair chahiye",
+                      a["alert_text"])
+        # Dobara check / restart (state file se reload) par duplicate nahi.
+        self.assertFalse(listener.check_session_revoked(self.state, now=NOW))
+        reloaded = listener.load_state(self.conn)
+        self.assertFalse(listener.check_session_revoked(reloaded, now=NOW))
+        self.assertEqual(len(self.queue()), 1)
+        # Re-pair: marker hata, dedupe reset; agli revocation phir alert.
+        os.remove(listener.SESSION_REVOKED_FILE)
+        self.assertFalse(listener.check_session_revoked(reloaded, now=NOW))
+        self.write_marker(recorded="2026-12-25T13:00:00+00:00")
+        self.assertTrue(listener.check_session_revoked(reloaded, now=NOW))
+        self.assertEqual(len(self.queue()), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

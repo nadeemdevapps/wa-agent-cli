@@ -22,12 +22,27 @@ Debounce (owner approved, 2026-12-24):
   hain. State/queue mein phone number/JID NAHI — chat sirf hash se pehchani
   jati hai, sirf sender name + short preview rakha jata hai.
 
+Group alert (2026-12-24): group ke aam messages alert NAHI hote, sirf
+owner ko @mention ho ya us ke message par quote-reply ho tab alert aata
+hai (debounce/batch/quote/seen-cancel/timestamp rules DM walay hi).
+owner ka number/JID repo, config ya env mein plaintext KABHI nahi rakha
+jata: apni identity runtime par session.db (whatsmeow_device) se derive
+hoti hai, sirf memory mein rehti hai, log/state/queue mein nahi jati.
+Mention preview mein "@<number>" bhi "@owner" se badal diya jata hai.
+
+Session band alert (2026-12-24): session revoke/logout par wacli store
+mein SESSION_REVOKED marker likhta hai. Listener marker dekh kar usi
+queue mein ek hi alert daalta hai ("session band ho gaya hai, re-pair
+chahiye"); marker ke content hash se dedupe hota hai, re-pair par marker
+hatte hi dedupe reset ho jata hai taake agli dafa phir alert aye.
+
 Rules: alert only, kisi ko auto-reply NAHI (Close Contact ko bhi nahi), chat
-seen nahi hoti. Groups/newsletters/bot/status ignore, group sirf mention par.
+seen nahi hoti. Newsletters/bot/status ignore.
 """
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -37,7 +52,13 @@ DB = os.environ.get("WACLI_DB", os.path.expanduser("~/.local/state/wacli/wacli.d
 QUEUE = os.environ.get("WACLI_ALERT_QUEUE", os.path.join(BASE, "alerts", "queue.jsonl"))
 STATE = os.environ.get("WACLI_ALERT_STATE", os.path.join(BASE, "alerts", "listener-state.json"))
 LOG = os.environ.get("WACLI_ALERT_LOG", os.path.join(BASE, "logs", "wacli-alert-listener.log"))
-OWN_JID_SUFFIX = os.environ.get("WACLI_OWN_JID", "")  # group mention check ke liye, optional
+# Session store DB ke saath hi hota hai; path env se badla ja sakta hai,
+# lekin identity (number/JID) kabhi env/config mein nahi di jati.
+SESSION_DB = os.environ.get(
+    "WACLI_SESSION_DB", os.path.join(os.path.dirname(DB), "session.db"))
+SESSION_REVOKED_FILE = os.environ.get(
+    "WACLI_SESSION_REVOKED_FILE",
+    os.path.join(os.path.dirname(DB), "SESSION_REVOKED"))
 MAX_AGE_SECS = int(os.environ.get("WACLI_ALERT_MAX_AGE_HOURS", "12")) * 3600
 DEBOUNCE_SECS = float(os.environ.get("WACLI_ALERT_DEBOUNCE_SECS", "45"))
 IMPORTANT_DEBOUNCE_SECS = float(os.environ.get("WACLI_ALERT_IMPORTANT_DEBOUNCE_SECS", "15"))
@@ -88,7 +109,102 @@ def _clean(text):
     return text[:120] + ("…" if len(text) > 120 else "")
 
 
-def preview(row):
+def normalize_jid(jid, default_domain=None):
+    """JID ko user@domain par normalize karo (device ":4" hissa hata kar).
+    Bare user ho to default_domain lagao. Khaali/ghalat par None."""
+    jid = (jid or "").strip()
+    if not jid:
+        return None
+    if "@" in jid:
+        user, domain = jid.rsplit("@", 1)
+    elif default_domain:
+        user, domain = jid, default_domain
+    else:
+        return None
+    user = user.split(":", 1)[0].strip()
+    domain = domain.strip().lower()
+    if not user or not domain:
+        return None
+    return f"{user}@{domain}"
+
+
+_own_cache = {"ids": frozenset(), "at": 0.0, "source": None}
+
+
+def _reset_own_cache():
+    _own_cache.update(ids=frozenset(), at=0.0, source=None)
+
+
+def _derive_own_ids(conn):
+    """Apni identity (PN + LID JID) runtime par derive karo.
+
+    Pehla source session.db ka whatsmeow_device row hai (paired device ki
+    apni jid + lid) — yehi authoritative hai. Wo na mile to wacli.db ke
+    recent from_me messages ke sender_jid se sab se aam PN/LID le lo.
+    Values sirf memory mein rehti hain; log/state/queue mein kabhi nahi.
+    """
+    ids = set()
+    try:
+        sconn = sqlite3.connect(f"file:{SESSION_DB}?mode=ro", uri=True, timeout=2)
+        try:
+            row = sconn.execute(
+                "SELECT jid, lid FROM whatsmeow_device LIMIT 1").fetchone()
+        finally:
+            sconn.close()
+        if row:
+            pn = normalize_jid(row[0], "s.whatsapp.net")
+            lid = normalize_jid(row[1], "lid")
+            ids.update(x for x in (pn, lid) if x)
+            if ids:
+                return frozenset(ids), "session.db"
+    except sqlite3.Error:
+        pass
+    try:
+        counts = {}
+        for (sender_jid,) in conn.execute(
+                """SELECT sender_jid FROM messages
+                   WHERE from_me=1 AND sender_jid IS NOT NULL AND sender_jid<>''
+                   ORDER BY rowid DESC LIMIT 2000"""):
+            jid = normalize_jid(sender_jid)
+            if jid and jid.rsplit("@", 1)[1] in ("s.whatsapp.net", "lid"):
+                counts[jid] = counts.get(jid, 0) + 1
+        for domain in ("s.whatsapp.net", "lid"):
+            best = max((j for j in counts if j.endswith("@" + domain)),
+                       key=lambda j: counts[j], default=None)
+            if best:
+                ids.add(best)
+    except sqlite3.Error:
+        pass
+    return frozenset(ids), ("messages" if ids else None)
+
+
+def own_ids(conn, now=None):
+    """Cached own identity; khaali ho to har scan retry, warna 60s TTL
+    (re-pair ke baad nayi identity khud pick ho jaye)."""
+    now = time.time() if now is None else now
+    if _own_cache["ids"] and now - _own_cache["at"] < 60:
+        return _own_cache["ids"]
+    ids, source = _derive_own_ids(conn)
+    if ids != _own_cache["ids"]:
+        # Sirf domains/count log hota hai, number/JID kabhi nahi.
+        domains = sorted({j.rsplit("@", 1)[1] for j in ids})
+        log(f"own identity derived source={source} domains={','.join(domains) or 'none'}")
+    _own_cache.update(ids=ids, at=now, source=source)
+    return ids
+
+
+def scrub_mentions(text, own):
+    """Preview se mention walay number hatao: apna "@<number>" "@owner"
+    ban jata hai, kisi aur ka lamba "@<digits>" bhi queue/state mein
+    plaintext nahi jata."""
+    for jid in own:
+        user = jid.split("@", 1)[0]
+        if user:
+            text = text.replace("@" + user, "@owner")
+    return re.sub(r"@\d{7,}", "@…", text)
+
+
+def preview(row, own=frozenset()):
     """Asal reply text. display_text quote mila kar deta hai
     ("> owner ka message\nasal reply"), is liye text field pehle."""
     text = (row["text"] or row["media_caption"] or "").strip()
@@ -102,16 +218,16 @@ def preview(row):
     if not text:
         mt = row["media_type"]
         text = f"[{mt}]" if mt else "[message]"
-    return _clean(text)
+    return _clean(scrub_mentions(text, own))
 
 
-def quoted_preview(row):
+def quoted_preview(row, own=frozenset()):
     """Quote kiya gaya (aam tor par owner ka apna) message, alag field."""
     disp = (row["display_text"] or "").strip()
     if row["quoted_msg_id"] and disp.startswith(">"):
         q = disp[1:].split("\n", 1)[0].strip()
         if q and q not in ("message", "(message)"):
-            return _clean(q)
+            return _clean(scrub_mentions(q, own))
     return None
 
 
@@ -129,8 +245,10 @@ def time_pkt(ts):
             return None
 
 
-def mentioned(conn, chat_jid, msg_id):
-    if not OWN_JID_SUFFIX:
+def mentioned(conn, chat_jid, msg_id, own):
+    """message_mentions ki JSON JID list mein apni PN/LID identity hai?
+    Exact normalized match — substring/number guess nahi."""
+    if not own:
         return False
     try:
         r = conn.execute(
@@ -138,7 +256,44 @@ def mentioned(conn, chat_jid, msg_id):
             (chat_jid, msg_id)).fetchone()
     except sqlite3.Error:
         return False
-    return bool(r and OWN_JID_SUFFIX in (r[0] or ""))
+    if not r or not r[0]:
+        return False
+    try:
+        jids = json.loads(r[0])
+    except ValueError:
+        jids = [r[0]]
+    if not isinstance(jids, list):
+        jids = [jids]
+    return any(normalize_jid(j) in own for j in jids if isinstance(j, str))
+
+
+def quote_reply_to_me(conn, row, own):
+    """Quote-reply owner ke message par hai? Do nishaniyan, koi ek kaafi:
+    quoted_sender_jid apni identity ho, ya quoted_msg_id usi chat mein
+    owner ke apne (from_me) message se match kare (PN/LID farq se
+    mehfooz, identity na mile tab bhi kaam karta hai)."""
+    if not row["quoted_msg_id"]:
+        return False
+    if own and normalize_jid(row["quoted_sender_jid"]) in own:
+        return True
+    try:
+        r = conn.execute(
+            """SELECT 1 FROM messages
+               WHERE chat_jid=? AND msg_id=? AND from_me=1 LIMIT 1""",
+            (row["chat_jid"], row["quoted_msg_id"])).fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(r)
+
+
+def group_alert_reasons(conn, row, own):
+    """Group message alert ke qabil hai to wajah list, warna khaali."""
+    reasons = []
+    if mentioned(conn, row["chat_jid"], row["msg_id"], own):
+        reasons.append("mention")
+    if quote_reply_to_me(conn, row, own):
+        reasons.append("quote_reply")
+    return reasons
 
 
 def load_seen(state):
@@ -172,7 +327,8 @@ def scan(conn, state, now=None):
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
         """SELECT rowid, chat_jid, chat_name, msg_id, sender_name, ts, from_me,
-                  text, display_text, quoted_msg_id, media_type, media_caption, reaction_emoji,
+                  text, display_text, quoted_msg_id, quoted_sender_jid,
+                  media_type, media_caption, reaction_emoji,
                   revoked, deleted_for_me
            FROM messages
            WHERE rowid > ?
@@ -180,6 +336,7 @@ def scan(conn, state, now=None):
         (state["watermark_rowid"],)).fetchall()
     if not rows:
         return 0
+    own = own_ids(conn, now)
     pending = state.setdefault("pending", {})
     changed = 0
     for row in rows:
@@ -210,8 +367,13 @@ def scan(conn, state, now=None):
         if row["msg_id"] in state.get("_seen", []):
             continue  # crash ke baad duplicate rokna
         is_group = jid.endswith("@g.us")
-        if is_group and not mentioned(conn, jid, row["msg_id"]):
-            continue
+        reasons = []
+        if is_group:
+            # Group ke aam messages alert nahi — sirf @mention ya
+            # owner ke message par quote-reply.
+            reasons = group_alert_reasons(conn, row, own)
+            if not reasons:
+                continue
         sender = (row["sender_name"] or row["chat_name"] or "Unknown").strip() or "Unknown"
         if sum(ch.isdigit() for ch in sender) >= 7:
             sender = "Unknown"  # unsaved contact ka number naam ki jagah aa sakta hai
@@ -221,14 +383,16 @@ def scan(conn, state, now=None):
         if p is None:
             p = {"sender": sender,
                  "group": row["chat_name"] if is_group else None,
+                 "reasons": [],
                  "previews": [], "quoted": None, "msg_ids": [], "count": 0,
                  "first_rowid": row["rowid"], "last_rowid": row["rowid"],
                  "first_seen_wall": now, "ts": row["ts"],
                  "important": important, "deadline": now + wait}
             pending[key] = p
         p["sender"] = sender
-        p["previews"] = (p["previews"] + [preview(row)])[-5:]
-        p["quoted"] = quoted_preview(row)
+        p["reasons"] = sorted(set(p.get("reasons", [])) | set(reasons))
+        p["previews"] = (p["previews"] + [preview(row, own)])[-5:]
+        p["quoted"] = quoted_preview(row, own)
         p["msg_ids"] = (p["msg_ids"] + [row["msg_id"]])[-20:]
         p["count"] += 1
         p["last_rowid"] = row["rowid"]
@@ -293,7 +457,9 @@ def flush_due(conn, state, now=None):
             # owner ne window ke andar parh liya: alert bilkul cancel.
             log(f"alert cancel (seen ho gaya): {p['sender']}")
             continue
+        reasons = p.get("reasons", [])
         alerts.append({
+            "type": "message",
             "ts": p["ts"],
             "time_pkt": time_pkt(p["ts"]),
             "sender": p["sender"],
@@ -303,6 +469,9 @@ def flush_due(conn, state, now=None):
             "count": p["count"],
             "seen": False,
             "group": p["group"],
+            "reasons": reasons,
+            "mention": "mention" in reasons,
+            "quote_reply": "quote_reply" in reasons,
             "msg_id": p["msg_ids"][-1] if p["msg_ids"] else None,
         })
     if alerts:
@@ -314,6 +483,70 @@ def flush_due(conn, state, now=None):
         log(f"{len(alerts)} batched alert(s) queued")
     save_state(state)
     return len(alerts)
+
+
+def _append_queue(alert):
+    os.makedirs(os.path.dirname(QUEUE), exist_ok=True)
+    with open(QUEUE, "a") as f:
+        f.write(json.dumps(alert, ensure_ascii=False) + "\n")
+    os.chmod(QUEUE, 0o600)
+
+
+def check_session_revoked(state, now=None):
+    """SESSION_REVOKED marker par ek hi queue alert (dedupe hash se).
+
+    wacli sync revoke/logout detect kar ke store mein marker likhta hai
+    (reason + recorded_at) aur daemon ruk jata hai; ye check usi marker
+    ko dekh kar maujooda hook/queue mechanism se owner ko khabar deta
+    hai. Marker hata (re-pair ho gaya) to dedupe reset, taake agli
+    revocation par phir alert aye. Return: alert queue hua ya nahi.
+    """
+    now = time.time() if now is None else now
+    try:
+        with open(SESSION_REVOKED_FILE, "rb") as f:
+            content = f.read()
+    except OSError:
+        if state.pop("session_revoked_alerted_hash", None) is not None:
+            save_state(state)
+            log("session revoked marker hat gaya (re-pair?), dedupe reset")
+        return False
+    digest = hashlib.sha256(content).hexdigest()
+    if state.get("session_revoked_alerted_hash") == digest:
+        return False  # is revocation ka alert pehle ja chuka hai
+    fields = {}
+    for line in content.decode("utf-8", "replace").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            fields[k.strip()] = v.strip()
+    ts = int(now)
+    recorded = fields.get("recorded_at", "")
+    try:
+        from datetime import datetime
+        ts = int(datetime.fromisoformat(
+            recorded.replace("Z", "+00:00")).timestamp())
+    except (ValueError, OverflowError):
+        pass
+    text = "WhatsApp session band ho gaya hai, re-pair chahiye."
+    _append_queue({
+        "type": "session_revoked",
+        "ts": ts,
+        "time_pkt": time_pkt(ts),
+        "sender": "WhatsApp session",
+        "preview": text,
+        "previews": [text],
+        "alert_text": text,
+        "quoted": None,
+        "count": 1,
+        "seen": False,
+        "group": None,
+        "reasons": ["session_revoked"],
+        "reason": fields.get("reason") or "logged_out",
+        "msg_id": f"session-revoked-{digest[:16]}",
+    })
+    state["session_revoked_alerted_hash"] = digest
+    save_state(state)
+    log("session revoked alert queued (re-pair chahiye)")
+    return True
 
 
 def wal_signature():
@@ -336,17 +569,39 @@ def main():
         log(f"watermark {state['watermark_rowid']} > max {max_rowid}, reset")
         state["watermark_rowid"] = max_rowid
         save_state(state)
+    # Group mention ke liye apni identity runtime par derive karo
+    # (log mein sirf domains aate hain, number/JID kabhi nahi).
+    own_ids(conn)
     log(f"listener start pid={os.getpid()} watermark={state['watermark_rowid']} "
         f"debounce={DEBOUNCE_SECS}s important={IMPORTANT_DEBOUNCE_SECS}s "
-        f"pending_recovered={len(state.get('pending', {}))}")
+        f"pending_recovered={len(state.get('pending', {}))} "
+        f"group_alert=mention+quote_reply session_revoked_alert=on")
     if once:
         scan(conn, state)
-        print(f"queued={flush_due(conn, state)}")
+        queued = flush_due(conn, state)
+        if check_session_revoked(state):
+            queued += 1
+        print(f"queued={queued}")
         return
+    # Start par hi marker check: listener band tha aur session revoke
+    # ho gaya to restart par alert mil jaye (dedupe state se).
+    try:
+        check_session_revoked(state)
+    except OSError as e:
+        log(f"session revoked check error: {e}")
     sig = wal_signature()
     last_scan = 0.0
+    last_session_check = time.time()
     while True:
         time.sleep(0.5)
+        # Session revoke par WAL event zaroori nahi (daemon ruk jata
+        # hai), is liye marker har 2s alag se check hota hai.
+        if time.time() - last_session_check >= 2:
+            last_session_check = time.time()
+            try:
+                check_session_revoked(state)
+            except OSError as e:
+                log(f"session revoked check error: {e}")
         new_sig = wal_signature()
         # WAL tabdeeli = event. Safety: har 30s bina event ke bhi scan.
         if new_sig != sig or time.time() - last_scan > 30:

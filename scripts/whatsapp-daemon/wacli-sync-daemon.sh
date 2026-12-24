@@ -66,7 +66,11 @@ run_supervisor() {
   log "supervisor start pid=$$ bin=$BIN store=$STORE presence=$PRESENCE stale=$STALE"
   while [ "$stopping" -eq 0 ]; do
     if [ -f "$STORE/SESSION_REVOKED" ]; then
-      log "SESSION_REVOKED marker maujood hai; supervisor ruk raha hai (re-pair ke baad start karein)"
+      # Alert queue ka akela writer alert listener hai (marker dekh kar
+      # dedupe ke saath "session band ho gaya hai, re-pair chahiye"
+      # bhejta hai); daemon yahan sirf fail-loop rokta hai taake
+      # duplicate alert na bane.
+      log "SESSION_REVOKED marker maujood hai; supervisor ruk raha hai (re-pair ke baad start karein); alert listener queue se khabar dega"
       break
     fi
     if [ ! -x "$BIN" ]; then

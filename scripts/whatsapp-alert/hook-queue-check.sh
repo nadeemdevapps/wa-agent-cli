@@ -35,14 +35,19 @@ for line in data[:last_nl + 1].decode("utf-8", "replace").splitlines() if last_n
         a = json.loads(line)
     except ValueError:
         continue
-    alerts.append({"sender": a.get("sender", "Unknown"),
+    alerts.append({"type": a.get("type", "message"),
+                   "sender": a.get("sender", "Unknown"),
                    "preview": a.get("preview", ""),
                    "previews": a.get("previews", []),
                    "count": a.get("count", 1),
                    "quoted": a.get("quoted"),
                    "time_pkt": a.get("time_pkt"),
                    "ts": a.get("ts"),
-                   "group": a.get("group")})
+                   "group": a.get("group"),
+                   "reasons": a.get("reasons", []),
+                   "mention": a.get("mention", False),
+                   "quote_reply": a.get("quote_reply", False),
+                   "alert_text": a.get("alert_text")})
 if not dry:
     os.makedirs(os.path.dirname(offset_file), exist_ok=True)
     # Queue truncate kar do taake previews plaintext pari na rahein,
@@ -53,13 +58,24 @@ if not dry:
         consumed = 0
     with open(offset_file, "w") as f:
         f.write(str(consumed))
+session_revoked = any(a["type"] == "session_revoked" for a in alerts)
+messages = sum(1 for a in alerts if a["type"] != "session_revoked")
+if session_revoked and messages:
+    wake_text = ("WhatsApp session band ho gaya hai, re-pair chahiye; "
+                 f"saath {messages} naya message alert bhi hai")
+elif session_revoked:
+    wake_text = "WhatsApp session band ho gaya hai, re-pair chahiye"
+else:
+    wake_text = f"WhatsApp par {len(alerts)} naya message aya hai"
 print(json.dumps({"count": len(alerts), "alerts": alerts[:20],
-                  "more": max(0, len(alerts) - 20)}))
+                  "more": max(0, len(alerts) - 20),
+                  "session_revoked": session_revoked,
+                  "wake_text": wake_text}))
 PY
 
 COUNT=$(jq -r '.count' "$HATCH_HOOK_STATE_DIR/.decision.json")
 if [ "$COUNT" -gt 0 ]; then
-  wake "WhatsApp par $COUNT naya message aya hai" "$(cat "$HATCH_HOOK_STATE_DIR/.decision.json")"
+  wake "$(jq -r '.wake_text' "$HATCH_HOOK_STATE_DIR/.decision.json")" "$(cat "$HATCH_HOOK_STATE_DIR/.decision.json")"
 else
   silent "koi naya WhatsApp message nahi" '{}'
 fi

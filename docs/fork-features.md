@@ -84,7 +84,9 @@ scripts/whatsapp-daemon/install-sync-service.sh   # systemd se hamesha-on
 - Env overrides: `WACLI_BIN`, `WACLI_STORE_DIR`, `WACLI_SYNC_PRESENCE`
   (normal|quiet), `WACLI_SYNC_STALE_THRESHOLD`, `WACLI_SYNC_LOG`.
 - Session revoke ho jaye (phone se logout) to daemon fail-loop nahi
-  chalata; dobara pair karna parta hai:
+  chalata; alert listener `SESSION_REVOKED` marker dekh kar queue se
+  "session band ho gaya hai, re-pair chahiye" alert bhejta hai
+  (section 4, dedupe ke saath). Dobara pair karna parta hai:
   `wacli auth logout` phir `wacli auth --phone <number>` aur phone par
   WhatsApp > Linked Devices > Link with phone number mein code daalo.
 - Phone par WhatsApp har 14 din mein ek dafa khulna chahiye, warna
@@ -117,13 +119,38 @@ Rules (2026-12-24, owner approved):
   asal reply `text` field mein hai; quote alag `quoted` field mein jata
   hai taake alert mein wazeh ho "aap ke ... ke jawab mein".
 - **Timestamp:** alert mein message ka waqt `time_pkt` (Asia/Karachi).
-- Reactions, revoked/deleted, groups (mention ke baghair),
-  newsletters/bot/status ignore. Purana backlog alert nahi hota.
+- Reactions, revoked/deleted, newsletters/bot/status ignore. Purana
+  backlog alert nahi hota.
+- **Group mention/quote-reply (2026-12-24):** group ke aam messages
+  alert nahi hote; sirf owner ko `@mention` ho ya us ke message par
+  quote-reply ho to alert aata hai, upar walay debounce/batch/quote/
+  seen-cancel/reply-cancel/timestamp rules ke saath. Alert mein `group`,
+  `reasons` (`mention`/`quote_reply`) aur dono flags aate hain.
+  **Number/JID kabhi plaintext nahi** — repo/config/env mein nahi
+  (purana `WACLI_OWN_JID` env khatam). Listener apni PN + LID identity
+  runtime par `session.db` ke `whatsmeow_device` row se derive karta
+  hai (na mile to recent `from_me` messages se), sirf memory mein
+  rakhta hai (60s cache), log mein sirf domains, state/queue mein
+  identity kabhi nahi. Mention `message_mentions` JID list se exact
+  normalized match (PN/LID dono); quote-reply `quoted_sender_jid` apni
+  identity se ya `quoted_msg_id` ke apne `from_me` message se match se
+  pehchana jata hai. Preview mein `@<apna number>` `@owner` ban jata
+  hai, kisi aur ka lamba `@<digits>` bhi hata diya jata hai.
+- **Session band/revoke alert (2026-12-24):** revoke/logout par wacli
+  store mein `SESSION_REVOKED` marker likhta hai aur sync daemon
+  fail-loop ke baghair ruk jata hai. Listener marker har 2s (aur start
+  par) check kar ke usi queue/hook se ek hi alert bhejta hai:
+  "WhatsApp session band ho gaya hai, re-pair chahiye."
+  (`type: session_revoked`). Dedupe marker content hash se state mein
+  hota hai, restart/watchdog par duplicate nahi; re-pair par marker
+  hatne se dedupe reset, agli revocation par phir alert. Queue ka
+  akela writer listener hai, daemon alag alert nahi bhejta.
 - Alert only — kisi ko auto-reply nahi, chat seen nahi hoti.
 - Env: `WACLI_DB`, `WACLI_ALERT_QUEUE`, `WACLI_ALERT_STATE`,
   `WACLI_ALERT_LOG`, `WACLI_ALERT_DEBOUNCE_SECS`,
   `WACLI_ALERT_IMPORTANT_DEBOUNCE_SECS`, `WACLI_ALERT_MAX_DEBOUNCE_SECS`,
-  `WACLI_ALERT_IMPORTANT_NAMES`.
+  `WACLI_ALERT_IMPORTANT_NAMES`, `WACLI_SESSION_DB`,
+  `WACLI_SESSION_REVOKED_FILE` (aakhri do sirf paths hain, identity nahi).
 - Install: `scripts/whatsapp-alert/install-alert-listener.sh`.
 
 ## Kahin aur clone kar ke continue karna
@@ -157,5 +184,8 @@ hai, us ke updates alag se vendor karne parte hain (`VENDORED.md` dekho).
 
 - Go tests: `pnpm test`; lint: `pnpm lint`; deadcode check vendored
   meowcaller ko exclude karta hai (`.github/workflows` dekho).
-- Alert listener simulated DB se test hota hai: quote-reply par preview
-  sirf asal reply + `quoted` alag + `time_pkt`; seen chat ka alert cancel.
+- Alert listener simulated DB se test hota hai
+  (`scripts/whatsapp-alert/test_wacli_alert_listener.py`, fake numbers):
+  quote-reply preview + `quoted` + `time_pkt`, seen-cancel, group aam
+  message khamosh, PN/LID mention, group quote-reply (dono tareeqay),
+  batch/reply-cancel, session-revoked alert dedupe + re-pair reset.
