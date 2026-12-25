@@ -106,8 +106,20 @@ func newSyncCmd(flags *rootFlags) *cobra.Command {
 			}()
 			var afterConnect func(context.Context) error
 			if mode == appPkg.SyncModeFollow {
+				// Hook the voice-call stack into the whatsmeow client
+				// before Sync connects, so `wacli call` can delegate to
+				// this process's live connection. Failure only disables
+				// call delegation; sync itself must keep running.
+				calls, callErr := installSyncCallService(a)
+				if callErr != nil {
+					_ = out.NewEventWriter(os.Stderr, flags.events).Emit("warning", map[string]any{
+						"code":    "call_delegation_unavailable",
+						"message": "voice call delegation unavailable in this sync process: " + callErr.Error(),
+					})
+					calls = nil
+				}
 				afterConnect = func(ctx context.Context) error {
-					stop, err := startSendDelegateServer(ctx, a, sendSpacing)
+					stop, err := startSendDelegateServer(ctx, a, sendSpacing, calls)
 					if err != nil {
 						return err
 					}

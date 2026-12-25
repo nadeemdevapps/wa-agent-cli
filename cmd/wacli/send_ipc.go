@@ -111,6 +111,14 @@ type sendDelegateRequest struct {
 	// spares the daemon its ffprobe or ffmpeg run; each one left out is probed.
 	Seconds  *int64 `json:"seconds,omitempty"`
 	Waveform []int  `json:"waveform,omitempty"`
+	// Call delegation (kind "call"): ring each call for RingSeconds,
+	// CallCount times, pausing CallIntervalMS between calls. The reply is
+	// a stream of event responses ending in one Done response, unlike the
+	// single response every other kind gets.
+	RingSeconds    int   `json:"ring_seconds,omitempty"`
+	HangupOnAnswer *bool `json:"hangup_on_answer,omitempty"`
+	CallCount      int   `json:"call_count,omitempty"`
+	CallIntervalMS int64 `json:"call_interval_ms,omitempty"`
 }
 
 type sendDelegateResponse struct {
@@ -156,6 +164,17 @@ type sendDelegateResponse struct {
 	Media               *mediaDownloadResult `json:"media,omitempty"`
 	Group               *types.GroupInfo     `json:"group,omitempty"`
 	Link                string               `json:"link,omitempty"`
+	// Call event stream fields (kind "call" only). Done marks the final
+	// response of the stream; Completed counts placed calls that reached
+	// an outcome.
+	Event     string `json:"event,omitempty"`
+	State     string `json:"state,omitempty"`
+	Outcome   string `json:"outcome,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+	Index     int    `json:"index,omitempty"`
+	Completed int    `json:"completed,omitempty"`
+	Done      bool   `json:"done,omitempty"`
 }
 
 type sendDelegateExecutor func(context.Context, sendDelegateRequest) (sendDelegateResponse, error)
@@ -239,13 +258,17 @@ func tryDelegateSend(ctx context.Context, flags *rootFlags, lockErr error, req s
 	return resp, true, nil
 }
 
-func startSendDelegateServer(ctx context.Context, a *app.App, spacing sendSpacing) (func(), error) {
-	return startSendDelegateServerForStore(ctx, a.StoreDir(), spacing, func(ctx context.Context, req sendDelegateRequest) (sendDelegateResponse, error) {
+func startSendDelegateServer(ctx context.Context, a *app.App, spacing sendSpacing, calls *callService) (func(), error) {
+	return startSendDelegateServerForStoreWithCalls(ctx, a.StoreDir(), spacing, func(ctx context.Context, req sendDelegateRequest) (sendDelegateResponse, error) {
 		return executeDelegatedSend(ctx, a, req)
-	})
+	}, calls)
 }
 
 func startSendDelegateServerForStore(ctx context.Context, storeDir string, spacing sendSpacing, execute sendDelegateExecutor) (func(), error) {
+	return startSendDelegateServerForStoreWithCalls(ctx, storeDir, spacing, execute, nil)
+}
+
+func startSendDelegateServerForStoreWithCalls(ctx context.Context, storeDir string, spacing sendSpacing, execute sendDelegateExecutor, calls *callService) (func(), error) {
 	ln, err := delegate.Listen(storeDir)
 	if err != nil {
 		return nil, err
@@ -265,6 +288,7 @@ func startSendDelegateServerForStore(ctx context.Context, storeDir string, spaci
 	// sends so a burst of `wacli send` processes delegating to this daemon
 	// leaves the wire paced instead of back-to-back. Disabled = no-op.
 	pacer := newSendPacer(spacing)
+	srv := &delegateServer{execute: execute, sendSlot: sendSlot, mediaSlot: mediaSlot, pacer: pacer, calls: calls}
 	go func() {
 		defer close(done)
 		for {
@@ -272,7 +296,7 @@ func startSendDelegateServerForStore(ctx context.Context, storeDir string, spaci
 			if err != nil {
 				return
 			}
-			go handleSendDelegateConn(ctx, conn, execute, sendSlot, pacer, mediaSlot)
+			go srv.handleConn(ctx, conn)
 		}
 	}()
 
@@ -283,6 +307,18 @@ func startSendDelegateServerForStore(ctx context.Context, storeDir string, spaci
 	return stop, nil
 }
 
+// delegateServer is one running sync process's delegation endpoint: the
+// serialized send queue, the separate media slot, and (when the voice hook
+// installed) the call service, which has its own slot so a ringing call
+// never blocks message sends.
+type delegateServer struct {
+	execute   sendDelegateExecutor
+	sendSlot  chan struct{}
+	mediaSlot chan struct{}
+	pacer     *sendPacer
+	calls     *callService
+}
+
 func handleSendDelegateConn(ctx context.Context, conn net.Conn, execute sendDelegateExecutor, sendSlot chan struct{}, pacer *sendPacer, mediaSlots ...chan struct{}) {
 	// Existing direct handler tests omit media support; the production server
 	// supplies one shared media slot across all of its accepted connections.
@@ -290,6 +326,15 @@ func handleSendDelegateConn(ctx context.Context, conn net.Conn, execute sendDele
 	if len(mediaSlots) != 0 {
 		mediaSlot = mediaSlots[0]
 	}
+	srv := &delegateServer{execute: execute, sendSlot: sendSlot, mediaSlot: mediaSlot, pacer: pacer}
+	srv.handleConn(ctx, conn)
+}
+
+func (srv *delegateServer) handleConn(ctx context.Context, conn net.Conn) {
+	execute := srv.execute
+	sendSlot := srv.sendSlot
+	mediaSlot := srv.mediaSlot
+	pacer := srv.pacer
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
 
@@ -322,10 +367,18 @@ func handleSendDelegateConn(ctx context.Context, conn net.Conn, execute sendDele
 	// transport alive through its budget and the final response write.
 	_ = conn.SetDeadline(deadline.Add(sendDelegateResponseGrace))
 
-	if req.Kind == mediaDownloadKind || req.Kind == deleteKind || isBatchKind(req.Kind) {
+	if req.Kind == mediaDownloadKind || req.Kind == deleteKind || isBatchKind(req.Kind) || req.Kind == callKind {
 		// A disconnected caller cancels queued work. Drain any trailing
 		// framing bytes before treating EOF as the end of the request.
 		go func() { _, _ = io.Copy(io.Discard, conn); cancel() }()
+	}
+	if req.Kind == callKind {
+		// Calls stream progress events and run on their own slot: a
+		// ringing call must not hold the send queue, and sends must not
+		// delay the ring. A disconnected caller (Ctrl+C) cancels the
+		// request context above, which hangs up and stops the loop.
+		srv.calls.serveCall(requestCtx, conn, req)
+		return
 	}
 	if req.Kind == mediaDownloadKind {
 		if mediaSlot == nil || req.Version != sendDelegateVersion {
@@ -448,6 +501,10 @@ func executeDelegatedSend(parent context.Context, a *app.App, req sendDelegateRe
 	defer cancel()
 
 	switch req.Kind {
+	case callKind:
+		// Handled as an event stream in handleConn, never here; reaching
+		// this switch means a caller bypassed the streaming path.
+		return sendDelegateResponse{}, fmt.Errorf("call delegation streams events; restart sync after upgrading")
 	case syncHealthKind:
 		client, ok := a.WA().(syncHealthClient)
 		if !ok {

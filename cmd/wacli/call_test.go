@@ -51,6 +51,10 @@ func TestCallCommandRejectsBadTargetsBeforeAuth(t *testing.T) {
 		{"call", "1234567890:5@s.whatsapp.net"},
 		{"call", "1234567890", "--ring-seconds", "0"},
 		{"call", "1234567890", "--ring-seconds", "301"},
+		{"call", "1234567890", "--count", "0"},
+		{"call", "1234567890", "--count", "101"},
+		{"call", "1234567890", "--interval", "61s"},
+		{"call", "1234567890", "--interval", "-1s"},
 		{"--read-only", "call", "1234567890"},
 	} {
 		if err := execute(args); err == nil {

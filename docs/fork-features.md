@@ -20,16 +20,30 @@ ring/signaling ke liye hai (missed-call purpose). Detail: [call.md](call.md),
 history: [calls.md](calls.md).
 
 ```bash
-wacli call <number> [--ring-seconds 20] [--hangup-on-answer=true] [--json]
+wacli call <number> [--ring-seconds 20] [--count 1] [--interval 1s] [--hangup-on-answer=true] [--json]
 ```
 
 - `--ring-seconds` (default 20, max 300): jawab na aye to itni dair ring
   kar ke kaat do. Chhoti value (5–8s) missed-call loops ke liye.
+- `--count` (default 1, max 100) + `--interval` (default 1s, max 60s):
+  missed-call loop ek hi command mein, har call ki progress `[i/N]` ke
+  saath live print hoti hai, aakhir mein `done: N/N calls completed`.
+  Ctrl+C current call kaat kar loop rok deta hai.
 - `--hangup-on-answer` (default true): uthate hi kaat do.
-- Store lock chahiye — pehle `sync --follow` daemon roko, call ke baad
-  daemon dobara start kar ke `connected` verify karo.
+- **Sync daemon chal raha ho to call usi ko delegate hoti hai** (section
+  3): sync process connect honay se pehle meowcaller hook lagata hai, is
+  liye call pehle se live connection par foran ring karti hai — daemon
+  rokna nahi parta, fresh connect ke 5–10s bhi nahi lagte, aur call ke
+  dauraan message sync/alerts chalte rehte hain (call ka apna slot hai,
+  send queue block nahi hoti; ek waqt mein ek hi call loop). Daemon purani
+  build ka ho to `unsupported send kind "call"` par command restart ka
+  kehti hai — upgrade ke baad daemon naye binary se restart karo. Voice
+  hook sync mein install na ho sake to sync `call_delegation_unavailable`
+  warning de kar chalta rehta hai, sirf call delegation band hoti hai.
+- Daemon na chal raha ho to command khud store lock le kar connect karti
+  hai (pehli ring se pehle kuch seconds lagte hain).
 - Outcomes: `answered`, `timeout`, `ended`, `interrupted`. `--json` par
-  har event NDJSON.
+  har event NDJSON (`index`/`total` ke saath).
 - Hadd: sandbox mein UDP blocked hai, is liye answered call "connecting"
   par rehti hai, audio nahi hota. Ring asal phone par jati hai.
 - Repeated missed calls ban risk barhati hain — count/timing soch kar.

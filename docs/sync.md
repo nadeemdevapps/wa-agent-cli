@@ -58,6 +58,7 @@ wacli sync [--once] [--follow] [--idle-exit 30s] [--max-reconnect 5m] [--stale-t
   - `chats mark-read`, `chats mark-unread`, `chats archive`, `chats unarchive`, `chats pin`, `chats unpin`, `chats mute`, and `chats unmute`.
   - `contacts check` and `contacts save`.
   - `groups create`, `groups invite link get`, `groups invite link revoke`, and `groups info`.
+  - `call` (voice ring test, including `--count` loops): the follow process hooks the call stack into its client before connecting and streams call events back to the caller. Calls run on their own slot, so ringing never blocks delegated sends; only one call loop runs at a time, and interrupting the caller hangs up and stops the loop. See [call](call.md).
 - Deletes use the send queue. The original command timeout includes lock waiting, target lookup and queue time. The follow process makes one revoke call and returns warnings to the caller. An older sync process rejects the request before sending. Restart `sync --follow` after upgrading to enable deletion.
 - Restart `sync --follow` after upgrading to enable newly supported commands such as `send status`; an older process rejects unsupported requests without sending.
 - After connecting, sync fetches WhatsApp chat app-state deltas (`regular_high` and `regular_low`) so starred, delete-for-me, mute, archive, pin, and mark-read changes made while `wacli` was offline are caught up instead of relying only on live push notifications.

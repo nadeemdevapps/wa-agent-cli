@@ -11,7 +11,7 @@ a ring/signaling test, not a conversation. For stored call history see
 ## Commands
 
 ```bash
-wacli call <number> [--ring-seconds 20] [--hangup-on-answer=true]
+wacli call <number> [--ring-seconds 20] [--count 1] [--interval 1s] [--hangup-on-answer=true]
 ```
 
 - `<number>` is a phone number (common formatting ok) or a user/LID JID
@@ -20,13 +20,48 @@ wacli call <number> [--ring-seconds 20] [--hangup-on-answer=true]
   command runs.
 - `--ring-seconds` (default 20, max 300): hang up if the peer has not
   answered yet.
+- `--count` (default 1, max 100): place this many calls in a row
+  (missed-call loop), printing progress per call (`[2/5] ...` and a final
+  `done: 5/5 calls completed`). `--interval` (default 1s, max 60s) pauses
+  between calls. Ctrl+C hangs up the current call and stops the loop.
 - `--hangup-on-answer` (default true): hang up the moment the peer answers.
   With `=false` the call stays up (still silent) until the peer ends it, the
   global `--timeout` fires, or you interrupt with Ctrl+C — interrupting
   always hangs up first.
-- The store lock is required, so stop `wacli sync --follow` first; the call
-  is not delegated to a running sync.
 - `--read-only` / `WACLI_READONLY=1` rejects the command.
+
+Repeated missed calls raise WhatsApp ban risk on an unofficial linked
+device; keep counts and pace deliberate.
+
+## Delegation to a running sync
+
+If `wacli sync --follow` is running for the same store, the call is
+delegated to that process over the local delegate socket (kind `call`),
+the same transport sends use. The sync process hooks the meowcaller stack
+into its whatsmeow client before connecting, so the call rings on the
+already-live connection — no fresh connect (which takes several seconds),
+no stopping sync, and message sync/alerts keep running during the call.
+Events stream back live, so `--count` progress prints as each call happens.
+Calls run on their own slot inside sync: a ringing call never blocks
+delegated message sends, and only one call loop runs at a time (a second
+`wacli call` queues until the first finishes or its `--timeout` expires,
+in which case it is refused without ringing). Interrupting the caller
+closes the delegation connection, which hangs up and stops the loop.
+
+Restart `sync --follow` after upgrading: an older sync process rejects
+delegated calls (`unsupported send kind "call"`) and the command tells you
+to restart it. If the voice hook cannot install in the sync process, sync
+logs a `call_delegation_unavailable` warning and keeps syncing; delegated
+calls then fail with a clear error instead of breaking sync.
+
+Without a running sync, the command takes the store lock and connects
+itself (detached socket, so an interrupt can still send the hangup), which
+adds a few seconds before the first ring. If another non-sync wacli
+process holds the lock, the command fails on the lock as before.
+
+The default command `--timeout` (5m) is extended automatically when a
+`--count` loop needs longer; an explicit `--timeout` is always respected
+and bounds queueing plus ringing.
 
 ## Output
 
@@ -42,17 +77,20 @@ state: ended
 ended: outcome=answered reason=
 ```
 
-With `--json`, each event is one NDJSON object on stdout with `event`
-(`calling`, `state`, `peer_accept`, `hangup`, `ended`), `to`, `call_id`,
+With `--count > 1` each line is prefixed `[i/N]` and a summary line ends
+the run. With `--json`, each event is one NDJSON object on stdout with
+`event` (`calling`, `state`, `peer_accept`, `hangup`, `ended`, plus
+`interrupted`/`summary` for loops), `to`, `call_id`, `index`, `total`,
 `ts` (epoch milliseconds), plus `state` on state events and
-`outcome`/`reason` on the final `ended` event.
+`outcome`/`reason` on each `ended` event.
 
 Outcomes: `answered` (peer picked up), `timeout` (no answer within
 `--ring-seconds`), `ended` (peer rejected or hung up first; `reason` carries
 WhatsApp's terminate reason when provided), `interrupted` (Ctrl+C, SIGTERM,
-or `--timeout` before answer). Exit status is 0 for every outcome once the
-call was placed, and non-zero only when the call could not be placed (not
-authenticated, lock held, voice hook unavailable, network error).
+or `--timeout` before answer). Exit status is 0 for every outcome once a
+call was placed, and non-zero only when no call could be placed (not
+authenticated, lock held by a non-sync process, voice hook unavailable,
+network error) or a later call in a `--count` loop fails to place.
 
 ## Examples
 
@@ -60,4 +98,5 @@ authenticated, lock held, voice hook unavailable, network error).
 wacli call 1234567890
 wacli call +1 234-567-890 --ring-seconds 30 --json
 wacli call 1234567890 --hangup-on-answer=false
+wacli call 1234567890 --ring-seconds 6 --count 5 --interval 2s
 ```

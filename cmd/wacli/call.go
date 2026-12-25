@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
 	"time"
 
+	"github.com/openclaw/wacli/internal/lock"
 	"github.com/openclaw/wacli/internal/meowcaller"
 	"github.com/openclaw/wacli/internal/out"
 	"github.com/openclaw/wacli/internal/wa"
@@ -23,15 +25,61 @@ const (
 	// period for the peer's end stanza after it is separate.
 	hangupSendTimeout = 5 * time.Second
 	hangupGracePeriod = 5 * time.Second
+	// loopHangupGracePeriod is the shorter end-stanza grace inside a
+	// --count loop: the outcome is already known, the wait only confirms
+	// the peer stopped ringing before the next offer, and a full grace
+	// per call would dominate the loop pace.
+	loopHangupGracePeriod = 2 * time.Second
 )
 
-// newCallCmd places one outbound WhatsApp voice call through the vendored
-// meowcaller stack (internal/meowcaller). It is a ring/signaling test tool:
-// no audio source or sink is attached, so nothing is heard on either side.
-// By default it hangs up as soon as the peer answers, or after
-// --ring-seconds with no answer, whichever comes first.
+// callLoopOptions is one `wacli call` run: count calls, each ringing up
+// to ringFor, pausing interval between calls.
+type callLoopOptions struct {
+	count          int
+	ringFor        time.Duration
+	interval       time.Duration
+	hangupOnAnswer bool
+}
+
+func (o callLoopOptions) hangupGrace() time.Duration {
+	if o.count > 1 {
+		return loopHangupGracePeriod
+	}
+	return hangupGracePeriod
+}
+
+// budget is how long the whole loop may take, for sizing the command
+// timeout when the user did not set one explicitly.
+func (o callLoopOptions) budget() time.Duration {
+	per := o.ringFor + o.hangupGrace() + o.interval
+	return time.Duration(o.count)*per + 30*time.Second
+}
+
+// callEvent is one lifecycle event of one call in a loop (index is
+// 1-based). The same shape is printed locally, streamed from the sync
+// process when delegated, and rendered by callEventPrinter.
+type callEvent struct {
+	event     string
+	index     int
+	total     int
+	callID    string
+	state     string
+	outcome   string
+	reason    string
+	completed int
+}
+
+// newCallCmd places outbound WhatsApp voice calls through the vendored
+// meowcaller stack (internal/meowcaller). It is a ring/signaling test
+// tool: no audio source or sink is attached, so nothing is heard on
+// either side. By default it hangs up as soon as the peer answers, or
+// after --ring-seconds with no answer, whichever comes first. When
+// `sync --follow` owns the store lock, the call is delegated to that
+// process's live connection instead of requiring a fresh connect.
 func newCallCmd(flags *rootFlags) *cobra.Command {
 	var ringSeconds int
+	var count int
+	var interval time.Duration
 	var hangupOnAnswer bool
 
 	cmd := &cobra.Command{
@@ -46,72 +94,110 @@ func newCallCmd(flags *rootFlags) *cobra.Command {
 			"command timeout (--timeout) fires, or you interrupt (Ctrl+C), which\n" +
 			"also hangs up. If nobody answers within --ring-seconds, wacli hangs\n" +
 			"up and reports outcome \"timeout\".\n\n" +
+			"--count repeats the call (missed-call loop), pausing --interval\n" +
+			"between calls and printing progress per call; Ctrl+C hangs up the\n" +
+			"current call and stops the loop.\n\n" +
+			"If `wacli sync --follow` is running, the call is delegated to its\n" +
+			"live connection and rings immediately, without stopping sync or\n" +
+			"reconnecting; message sync keeps running during the call. Without\n" +
+			"a running sync, the command takes the store lock and connects\n" +
+			"itself, which takes a few seconds before the ring.\n\n" +
 			"Exit status is 0 whenever the call was placed and reached an outcome\n" +
 			"(answered, timeout, ended, interrupted); the outcome line (or the\n" +
 			"final NDJSON event with --json) says which. It is non-zero only when\n" +
-			"the call could not be placed at all.\n\n" +
-			"The store lock is required: stop `wacli sync --follow` first, or the\n" +
-			"command fails to acquire the lock.",
+			"the call could not be placed at all.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if ringSeconds <= 0 || ringSeconds > maxRingSeconds {
 				return fmt.Errorf("--ring-seconds must be between 1 and %d", maxRingSeconds)
 			}
-			return runCall(flags, args[0], time.Duration(ringSeconds)*time.Second, hangupOnAnswer)
+			if count < 1 || count > maxCallCount {
+				return fmt.Errorf("--count must be between 1 and %d", maxCallCount)
+			}
+			if interval < 0 || interval > maxCallInterval {
+				return fmt.Errorf("--interval must be between 0 and %s", maxCallInterval)
+			}
+			opts := callLoopOptions{
+				count:          count,
+				ringFor:        time.Duration(ringSeconds) * time.Second,
+				interval:       interval,
+				hangupOnAnswer: hangupOnAnswer,
+			}
+			return runCall(flags, args[0], opts, cmd.Flags().Changed("timeout"))
 		},
 	}
 	cmd.Flags().IntVar(&ringSeconds, "ring-seconds", 20, "hang up if the peer has not answered after this many seconds (max 300)")
+	cmd.Flags().IntVar(&count, "count", 1, "place this many calls in a row (max 100)")
+	cmd.Flags().DurationVar(&interval, "interval", time.Second, "pause between calls when --count > 1 (max 60s)")
 	cmd.Flags().BoolVar(&hangupOnAnswer, "hangup-on-answer", true, "hang up as soon as the peer answers")
 	return cmd
 }
 
-// callEventPrinter prints call lifecycle events as human lines, or as NDJSON
-// (one JSON object per line) when --json is set. Safe for concurrent use:
-// meowcaller callbacks fire from its own goroutines.
+// callEventPrinter prints call lifecycle events as human lines, or as
+// NDJSON (one JSON object per line) when --json is set. Safe for
+// concurrent use: meowcaller callbacks fire from its own goroutines.
 type callEventPrinter struct {
 	mu     sync.Mutex
 	asJSON bool
 	to     string
-	callID string
 }
 
-func (p *callEventPrinter) emit(event string, fields map[string]any) {
+func (p *callEventPrinter) emit(ev callEvent) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.asJSON {
 		payload := map[string]any{
-			"event": event,
+			"event": ev.event,
 			"to":    p.to,
 			"ts":    time.Now().UTC().UnixMilli(),
+			"index": ev.index,
+			"total": ev.total,
 		}
-		if p.callID != "" {
-			payload["call_id"] = p.callID
+		if ev.callID != "" {
+			payload["call_id"] = ev.callID
 		}
-		for k, v := range fields {
-			payload[k] = v
+		if ev.state != "" {
+			payload["state"] = ev.state
+		}
+		if ev.outcome != "" {
+			payload["outcome"] = ev.outcome
+		}
+		if ev.reason != "" {
+			payload["reason"] = ev.reason
+		}
+		if ev.event == "summary" || ev.event == "interrupted" {
+			payload["completed"] = ev.completed
 		}
 		if b, err := json.Marshal(payload); err == nil {
 			fmt.Fprintln(os.Stdout, string(b))
 		}
 		return
 	}
-	switch event {
+	prefix := ""
+	if ev.total > 1 && ev.event != "summary" && ev.event != "interrupted" {
+		prefix = fmt.Sprintf("[%d/%d] ", ev.index, ev.total)
+	}
+	switch ev.event {
 	case "calling":
-		fmt.Fprintf(os.Stdout, "calling %s (call %s)\n", p.to, p.callID)
+		fmt.Fprintf(os.Stdout, "%scalling %s (call %s)\n", prefix, p.to, ev.callID)
 	case "state":
-		fmt.Fprintf(os.Stdout, "state: %s\n", fields["state"])
+		fmt.Fprintf(os.Stdout, "%sstate: %s\n", prefix, ev.state)
 	case "peer_accept":
-		fmt.Fprintln(os.Stdout, "peer answered")
+		fmt.Fprintf(os.Stdout, "%speer answered\n", prefix)
 	case "hangup":
-		fmt.Fprintf(os.Stdout, "hanging up (%s)\n", fields["reason"])
+		fmt.Fprintf(os.Stdout, "%shanging up (%s)\n", prefix, ev.reason)
 	case "ended":
-		line := fmt.Sprintf("ended: outcome=%s", fields["outcome"])
-		if reason, _ := fields["reason"].(string); reason != "" {
-			line += " reason=" + reason
+		line := fmt.Sprintf("%sended: outcome=%s", prefix, ev.outcome)
+		if ev.reason != "" {
+			line += " reason=" + ev.reason
 		}
 		fmt.Fprintln(os.Stdout, line)
+	case "summary":
+		fmt.Fprintf(os.Stdout, "done: %d/%d calls completed\n", ev.completed, ev.total)
+	case "interrupted":
+		fmt.Fprintf(os.Stdout, "interrupted: %d/%d calls completed\n", ev.completed, ev.total)
 	default:
-		fmt.Fprintln(os.Stdout, event)
+		fmt.Fprintf(os.Stdout, "%s%s\n", prefix, ev.event)
 	}
 }
 
@@ -175,7 +261,7 @@ func isSelfCallTarget(toJID types.JID, own ...types.JID) bool {
 	return false
 }
 
-func runCall(flags *rootFlags, target string, ringFor time.Duration, hangupOnAnswer bool) error {
+func runCall(flags *rootFlags, target string, opts callLoopOptions, timeoutChanged bool) error {
 	if err := flags.requireWritable(); err != nil {
 		return err
 	}
@@ -189,16 +275,49 @@ func runCall(flags *rootFlags, target string, ringFor time.Duration, hangupOnAns
 
 	sigCtx, stopSignals := signalContextWithEvents(out.NewEventWriter(os.Stderr, flags.events))
 	defer stopSignals()
-	ctx, cancel := withTimeout(sigCtx, flags)
+	// A --count loop can legitimately outlast the default command
+	// timeout; only an explicit --timeout bounds it tighter.
+	ctx := sigCtx
+	var cancel context.CancelFunc
+	if timeoutChanged || opts.budget() <= commandTimeout(flags) {
+		ctx, cancel = withTimeout(sigCtx, flags)
+	} else {
+		ctx, cancel = context.WithTimeout(sigCtx, opts.budget())
+	}
 	defer cancel()
 
-	// Lock + auth first, then install meowcaller on the raw whatsmeow client
-	// BEFORE connecting: its <ack>/<call> interception must be in place
-	// before the receive loop starts. Deliberately not openLiveApp, which
-	// connects before we could hook.
+	printer := &callEventPrinter{asJSON: flags.asJSON, to: toJID.String()}
+
+	// Lock + auth first, then install meowcaller on the raw whatsmeow
+	// client BEFORE connecting: its <ack>/<call> interception must be in
+	// place before the receive loop starts. Deliberately not
+	// openLiveApp, which connects before we could hook. If sync already
+	// owns the lock, delegate to its live connection instead.
 	a, lk, err := newApp(ctx, flags, true, false)
 	if err != nil {
-		return err
+		if !lock.IsLocked(err) {
+			return err
+		}
+		hangupOnAnswer := opts.hangupOnAnswer
+		completed, derr := delegateCall(ctx, flags, sendDelegateRequest{
+			To:             toJID.String(),
+			RingSeconds:    int(opts.ringFor / time.Second),
+			HangupOnAnswer: &hangupOnAnswer,
+			CallCount:      opts.count,
+			CallIntervalMS: durationMillis(opts.interval),
+		}, printer.emit)
+		if errors.Is(derr, errSendDelegateUnavailable) {
+			// Lock held but no delegate socket: some other wacli
+			// process owns the store. Report the lock, as before.
+			return err
+		}
+		if derr != nil {
+			return derr
+		}
+		if opts.count > 1 {
+			printer.emit(callEvent{event: "summary", total: opts.count, completed: completed})
+		}
+		return nil
 	}
 	defer closeApp(a, lk)
 
@@ -212,7 +331,7 @@ func runCall(flags *rootFlags, target string, ringFor time.Duration, hangupOnAns
 	if isSelfCallTarget(toJID, rawWA.Store.GetJID(), rawWA.Store.GetLID()) {
 		return fmt.Errorf("call target %q is your own number", target)
 	}
-	// Offer gate closed: this command only places one outbound call, so
+	// Offer gate closed: this command only places outbound calls, so
 	// inbound offers must not be engaged (no <preaccept>, no decryption,
 	// no media) while it runs.
 	caller := meowcaller.NewClient(rawWA, meowcaller.WithOfferGate(func(meowcaller.IncomingOffer) bool {
@@ -223,75 +342,142 @@ func runCall(flags *rootFlags, target string, ringFor time.Duration, hangupOnAns
 	}
 	// Detached socket: SIGINT/SIGTERM/--timeout cancels ctx, and the
 	// <terminate> hangup that follows must still reach the peer, so the
-	// websocket must not be closed by that cancellation. closeApp (deferred
-	// above) disconnects once the hangup has had its chance.
+	// websocket must not be closed by that cancellation. closeApp
+	// (deferred above) disconnects once the hangup has had its chance.
 	if err := a.ConnectDetachedSocket(ctx); err != nil {
 		return err
 	}
 
-	printer := &callEventPrinter{asJSON: flags.asJSON, to: toJID.String()}
-	call, err := caller.Call(ctx, toJID.String())
+	completed, err := runCallLoop(ctx, func(ctx context.Context) (callHandle, error) {
+		return caller.Call(ctx, toJID.String())
+	}, opts, printer.emit)
 	if err != nil {
 		return fmt.Errorf("place call to %s: %w", toJID, err)
 	}
-	printer.mu.Lock()
-	printer.callID = call.ID()
-	printer.mu.Unlock()
-	printer.emit("calling", map[string]any{"ring_seconds": int(ringFor / time.Second)})
+	if opts.count > 1 {
+		printer.emit(callEvent{event: "summary", total: opts.count, completed: completed})
+	}
+	return nil
+}
+
+// runCallLoop places opts.count calls in a row, emitting each call's
+// events, and returns how many reached an outcome. Interrupting ctx
+// hangs up the current call, emits "interrupted", and stops the loop
+// without an error. A place failure returns the completed count and the
+// error; the caller decides how to report it.
+func runCallLoop(
+	ctx context.Context,
+	place func(context.Context) (callHandle, error),
+	opts callLoopOptions,
+	emit func(callEvent),
+) (int, error) {
+	completed := 0
+	for i := 1; i <= opts.count; i++ {
+		if i > 1 && opts.interval > 0 {
+			timer := time.NewTimer(opts.interval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				emit(callEvent{event: "interrupted", index: i - 1, total: opts.count, completed: completed})
+				return completed, nil
+			case <-timer.C:
+			}
+		}
+		call, err := place(ctx)
+		if err != nil {
+			if ctx.Err() != nil && completed > 0 {
+				emit(callEvent{event: "interrupted", index: i - 1, total: opts.count, completed: completed})
+				return completed, nil
+			}
+			return completed, err
+		}
+		outcome, reason := runOneCall(ctx, call, opts, i, emit)
+		completed++
+		emit(callEvent{event: "ended", index: i, total: opts.count, callID: call.ID(), outcome: outcome, reason: reason, completed: completed})
+		if outcome == "interrupted" {
+			if opts.count > 1 {
+				emit(callEvent{event: "interrupted", index: i, total: opts.count, completed: completed})
+			}
+			return completed, nil
+		}
+	}
+	return completed, nil
+}
+
+// runOneCall wires listeners on a placed call and blocks until its
+// outcome (see waitForCallOutcome).
+func runOneCall(ctx context.Context, call callHandle, opts callLoopOptions, index int, emit func(callEvent)) (outcome, reason string) {
+	base := callEvent{index: index, total: opts.count, callID: call.ID()}
+	ev := base
+	ev.event = "calling"
+	emit(ev)
 
 	accepted := make(chan struct{})
 	var acceptOnce sync.Once
 	ended := make(chan string, 1)
 	var endOnce sync.Once
 
-	// Register listeners immediately after placing the call. OnPeerAccept
-	// fires at once if acceptance already arrived; OnStateChange only
-	// reports transitions from here on, so also print the current state.
+	// Register listeners immediately after placing the call.
+	// OnPeerAccept fires at once if acceptance already arrived;
+	// OnStateChange only reports transitions from here on, so also emit
+	// the current state.
 	call.OnStateChange(func(phase meowcaller.CallPhase) {
-		printer.emit("state", map[string]any{"state": callPhaseName(phase)})
+		ev := base
+		ev.event = "state"
+		ev.state = callPhaseName(phase)
+		emit(ev)
 	})
 	call.OnPeerAccept(func() {
-		printer.emit("peer_accept", nil)
+		ev := base
+		ev.event = "peer_accept"
+		emit(ev)
 		acceptOnce.Do(func() { close(accepted) })
 	})
 	call.OnEnd(func(reason string) {
 		endOnce.Do(func() { ended <- reason })
 	})
-	printer.emit("state", map[string]any{"state": callPhaseName(call.State())})
+	ev = base
+	ev.event = "state"
+	ev.state = callPhaseName(call.State())
+	emit(ev)
 	if call.State() == meowcaller.CallPhaseEnded {
 		// The peer ended the call before OnEnd was registered.
 		endOnce.Do(func() { ended <- "" })
 	}
 
-	outcome, reason := waitForCallOutcome(ctx, call, printer, accepted, ended, ringFor, hangupOnAnswer)
-	printer.emit("ended", map[string]any{"outcome": outcome, "reason": reason})
-	return nil
+	return waitForCallOutcome(ctx, call, func(why string) {
+		ev := base
+		ev.event = "hangup"
+		ev.reason = why
+		emit(ev)
+	}, accepted, ended, opts)
 }
 
 // waitForCallOutcome blocks until the call ends, is answered (with
-// hangup-on-answer), the ring timer expires, or ctx is cancelled by SIGINT,
-// SIGTERM, or the command timeout — hanging up in every case except a
-// peer-initiated end. It returns the outcome and the OnEnd reason ("" if the
-// peer never sent one within the grace period).
+// hangup-on-answer), the ring timer expires, or ctx is cancelled by
+// SIGINT, SIGTERM, --timeout, or a delegated caller disconnecting —
+// hanging up in every case except a peer-initiated end. It returns the
+// outcome and the OnEnd reason ("" if the peer never sent one within
+// the grace period).
 func waitForCallOutcome(
 	ctx context.Context,
-	call *meowcaller.Call,
-	printer *callEventPrinter,
+	call callHandle,
+	onHangup func(why string),
 	accepted <-chan struct{},
 	ended <-chan string,
-	ringFor time.Duration,
-	hangupOnAnswer bool,
+	opts callLoopOptions,
 ) (outcome, reason string) {
-	ringTimer := time.NewTimer(ringFor)
+	ringTimer := time.NewTimer(opts.ringFor)
 	defer ringTimer.Stop()
 	ringC := ringTimer.C
 
 	hangupAndWait := func(why string) string {
-		printer.emit("hangup", map[string]any{"reason": why})
-		// Bound the <terminate> send: it runs on a detached socket (see
-		// runCall) so an interrupt cannot close the websocket under it,
-		// but a wedged send must not hang the command either. The send
-		// goroutine is abandoned on timeout; closeApp disconnects next.
+		onHangup(why)
+		// Bound the <terminate> send: on the standalone path it runs on
+		// a detached socket so an interrupt cannot close the websocket
+		// under it, and in the sync process the connection outlives the
+		// request; either way a wedged send must not hang the loop. The
+		// send goroutine is abandoned on timeout.
 		hangupDone := make(chan error, 1)
 		go func() { hangupDone <- call.Hangup() }()
 		select {
@@ -302,12 +488,18 @@ func waitForCallOutcome(
 		case <-time.After(hangupSendTimeout):
 			fmt.Fprintf(os.Stderr, "hangup: send did not complete within %s\n", hangupSendTimeout)
 		}
-		// Grace period for the peer/server end stanza; independent of ctx,
-		// which may already be cancelled by the interrupt that got us here.
+		// Grace period for the peer/server end stanza; independent of
+		// ctx, which may already be cancelled by the interrupt that got
+		// us here. An interrupt keeps it short: the outcome is known and
+		// the call slot should free up for the next request.
+		grace := opts.hangupGrace()
+		if why == "interrupted" && grace > time.Second {
+			grace = time.Second
+		}
 		select {
 		case r := <-ended:
 			return r
-		case <-time.After(hangupGracePeriod):
+		case <-time.After(grace):
 			return ""
 		}
 	}
@@ -323,7 +515,7 @@ func waitForCallOutcome(
 		case <-accepted:
 			answered = true
 			accepted = nil // one-shot; disable this case
-			if hangupOnAnswer {
+			if opts.hangupOnAnswer {
 				return "answered", hangupAndWait("peer answered")
 			}
 			// Answered: the ring deadline no longer applies. Drain the
