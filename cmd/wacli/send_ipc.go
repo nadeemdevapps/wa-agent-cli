@@ -264,10 +264,6 @@ func startSendDelegateServer(ctx context.Context, a *app.App, spacing sendSpacin
 	}, calls)
 }
 
-func startSendDelegateServerForStore(ctx context.Context, storeDir string, spacing sendSpacing, execute sendDelegateExecutor) (func(), error) {
-	return startSendDelegateServerForStoreWithCalls(ctx, storeDir, spacing, execute, nil)
-}
-
 func startSendDelegateServerForStoreWithCalls(ctx context.Context, storeDir string, spacing sendSpacing, execute sendDelegateExecutor, calls *callService) (func(), error) {
 	ln, err := delegate.Listen(storeDir)
 	if err != nil {
@@ -317,17 +313,6 @@ type delegateServer struct {
 	mediaSlot chan struct{}
 	pacer     *sendPacer
 	calls     *callService
-}
-
-func handleSendDelegateConn(ctx context.Context, conn net.Conn, execute sendDelegateExecutor, sendSlot chan struct{}, pacer *sendPacer, mediaSlots ...chan struct{}) {
-	// Existing direct handler tests omit media support; the production server
-	// supplies one shared media slot across all of its accepted connections.
-	var mediaSlot chan struct{}
-	if len(mediaSlots) != 0 {
-		mediaSlot = mediaSlots[0]
-	}
-	srv := &delegateServer{execute: execute, sendSlot: sendSlot, mediaSlot: mediaSlot, pacer: pacer}
-	srv.handleConn(ctx, conn)
 }
 
 func (srv *delegateServer) handleConn(ctx context.Context, conn net.Conn) {
