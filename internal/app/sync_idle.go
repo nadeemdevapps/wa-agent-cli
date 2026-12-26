@@ -2,12 +2,32 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"sync/atomic"
 	"time"
 
 	"github.com/openclaw/wacli/internal/wa"
 )
+
+// ErrReconnectGaveUp marks a reconnect loop that hit its --max-reconnect
+// deadline. The sync process exits with it so an external supervisor can
+// fresh-start the process: a fresh process reliably connects where an
+// in-process reconnect loop can stay stuck after a websocket drop.
+var ErrReconnectGaveUp = errors.New("reconnect deadline exceeded; exiting for supervisor fresh-start")
+
+var reconnectErrorRedactPattern = regexp.MustCompile(`[0-9]{7,}(@[a-z.]+)?`)
+
+// redactReconnectError strips phone-number/JID-shaped digit runs from a dial
+// error before it is logged. Websocket close codes/reasons carry no digits
+// that long, so they survive for diagnosis.
+func redactReconnectError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return reconnectErrorRedactPattern.ReplaceAllString(err.Error(), "[redacted]")
+}
 
 // A revocation can queue both Disconnected and LoggedOut. Even if select
 // chooses Disconnected first, a queued logout must prevent another dial.
@@ -121,11 +141,24 @@ func (a *App) reconnect(ctx context.Context, maxDuration time.Duration, presence
 		rctx, cancel = context.WithTimeout(ctx, maxDuration)
 		defer cancel()
 	}
+	attempts := 0
 	err := a.wa.ReconnectWithBackoff(rctx, 2*time.Second, 30*time.Second, wa.ConnectOptions{
 		SuppressInitialAvailablePresence: !presenceMode.SendsAvailablePresence(),
+	}, func(attempt int, attemptErr error, nextDelay time.Duration) {
+		attempts = attempt
+		a.emitOrPrint("reconnect_attempt_failed", map[string]any{
+			"attempt":    attempt,
+			"error":      redactReconnectError(attemptErr),
+			"next_delay": nextDelay.String(),
+		}, "Reconnect attempt %d failed: %s (retry in %s)\n", attempt, redactReconnectError(attemptErr), nextDelay)
 	})
 	if err != nil && ctx.Err() == nil {
-		return fmt.Errorf("could not reconnect after %s: %w", maxDuration, err)
+		a.emitOrPrint("reconnect_gave_up", map[string]any{
+			"attempts":     attempts,
+			"max_duration": maxDuration.String(),
+			"error":        redactReconnectError(err),
+		}, "Could not reconnect after %s (%d attempts); exiting so the supervisor can fresh-start sync.\n", maxDuration, attempts)
+		return fmt.Errorf("%w: could not reconnect after %s (%d attempts): %w", ErrReconnectGaveUp, maxDuration, attempts, err)
 	}
 	return err
 }

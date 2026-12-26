@@ -90,13 +90,38 @@ scripts/whatsapp-daemon/install-sync-service.sh   # systemd se hamesha-on
 
 - Supervisor sync child ko auto-restart karta hai, heartbeat file
   (`~/.local/state/wacli/HEARTBEAT`) fresh rehti hai; `status` pid,
-  child, heartbeat aur log tail dikhata hai.
+  child, heartbeat, connected-state aur log tail dikhata hai.
+- **Disconnect recovery (2026-12-26 fix):** pehle child
+  `--max-reconnect 0` (unlimited) se chalta tha; websocket EOF ke baad
+  wahi process "reconnecting" mein atka rehta aur kabhi recover nahi
+  hota tha, sirf 30-minute watchdog fresh start karta tha. Ab do hisse
+  hain: (1) child `--max-reconnect 2m` se chalta hai — har failed
+  reconnect attempt `reconnect_attempt_failed` event mein error
+  (websocket close code samet, number/JID redacted) aur next delay ke
+  saath log hota hai, aur 2 minute disconnected rehne par child
+  `reconnect_gave_up` event de kar exit kar jata hai taake supervisor
+  fresh start kare (fresh process reliably connect hota hai).
+  (2) Safety net: sync har 15s store mein `CONNECTED_STATE` likhta hai
+  (`state=connected|disconnected since=… updated=…`, koi identifier
+  nahi). Supervisor poll karta hai; disconnected 180s se zyada rahe,
+  file 90s se update na ho, ya file hi na mile to child kill karke
+  fresh restart. HEARTBEAT is kaam ke liye istemal nahi hota — wo
+  activity marker hai, quiet healthy session wahan stale lag sakta hai.
+  Restart backoff 5s se double ho kar 300s cap hai; har recovery cycle
+  kam az kam reconnect deadline jitna lamba hai, is liye fail-loop
+  WhatsApp ko hammer nahi karta.
 - VM/machine restart (takreeban har 30 minute observed) ke baad systemd
-  service (`Restart=always`) daemon dobara utha deti hai. Watchdog cron
-  har 30 minute health check kar ke band mile to restart + `connected`
-  verify karta hai, healthy ho to khamosh.
+  service (`Restart=always`) daemon dobara utha deti hai — units
+  machine replacement par gayab ho sakti hain, to dono install script
+  dobara chalao (`install-sync-service.sh` +
+  `scripts/whatsapp-alert/install-alert-listener.sh`) aur
+  `systemctl is-active wacli-sync.service wacli-alert-listener.service`
+  se verify karo. Watchdog cron har 30 minute health check kar ke band
+  mile to restart + `connected` verify karta hai, healthy ho to khamosh.
 - Env overrides: `WACLI_BIN`, `WACLI_STORE_DIR`, `WACLI_SYNC_PRESENCE`
-  (normal|quiet), `WACLI_SYNC_STALE_THRESHOLD`, `WACLI_SYNC_LOG`.
+  (normal|quiet), `WACLI_SYNC_STALE_THRESHOLD`,
+  `WACLI_SYNC_MAX_RECONNECT` (default `2m`),
+  `WACLI_SYNC_STUCK_SECONDS` (default `180`), `WACLI_SYNC_LOG`.
 - Session revoke ho jaye (phone se logout) to daemon fail-loop nahi
   chalata; alert listener `SESSION_REVOKED` marker dekh kar queue se
   "session band ho gaya hai, re-pair chahiye" alert bhejta hai
@@ -286,7 +311,8 @@ Phir:
 2. Alert listener: paths/env set kar ke
    `scripts/whatsapp-alert/install-alert-listener.sh`, aur hook script
    apne agent/hook system mein lagao.
-3. Verify: daemon `status` mein heartbeat fresh + log mein `connected`;
+3. Verify: daemon `status` mein heartbeat fresh, `connected_state`
+   `state=connected` + log mein `connected`;
    test message par debounce ke baad queue mein alert.
 
 Upstream updates: `git fetch upstream && git merge upstream/main`

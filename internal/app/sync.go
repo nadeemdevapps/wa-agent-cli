@@ -124,6 +124,10 @@ func (a *App) Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	if err := a.OpenWA(); err != nil {
 		return SyncResult{}, err
 	}
+	if opts.Mode == SyncModeFollow {
+		// Liveness signal for the external supervisor; see CONNECTED_STATE.
+		a.startConnectedStateWriter(syncCtx)
+	}
 	if opts.Mode == SyncModeFollow && opts.StaleThreshold > 0 {
 		restoreAutoReconnect, ok := a.wa.SetAutoReconnect(false)
 		if !ok {

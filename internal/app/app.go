@@ -35,7 +35,7 @@ type WAClient interface {
 	AddEventHandler(handler func(any)) uint32
 	AddEventHandlerWithSuccessStatus(handler func(any) bool) uint32
 	RemoveEventHandler(id uint32)
-	ReconnectWithBackoff(ctx context.Context, minDelay, maxDelay time.Duration, opts wa.ConnectOptions) error
+	ReconnectWithBackoff(ctx context.Context, minDelay, maxDelay time.Duration, opts wa.ConnectOptions, onAttempt wa.ReconnectAttemptObserver) error
 
 	ResolveChatName(ctx context.Context, chat types.JID, pushName string) string
 	ResolveLIDToPN(ctx context.Context, jid types.JID) types.JID

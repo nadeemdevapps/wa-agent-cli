@@ -368,9 +368,15 @@ func (f *fakeWA) RemoveEventHandler(id uint32) {
 	delete(f.handlers, id)
 }
 
-func (f *fakeWA) ReconnectWithBackoff(ctx context.Context, minDelay, maxDelay time.Duration, opts wa.ConnectOptions) error {
+func (f *fakeWA) ReconnectWithBackoff(ctx context.Context, minDelay, maxDelay time.Duration, opts wa.ConnectOptions, onAttempt wa.ReconnectAttemptObserver) error {
 	opts.AllowQR = false
-	return f.Connect(ctx, opts)
+	if err := f.Connect(ctx, opts); err != nil {
+		if onAttempt != nil {
+			onAttempt(1, err, minDelay)
+		}
+		return err
+	}
+	return nil
 }
 
 func (f *fakeWA) ResolveChatName(ctx context.Context, chat types.JID, pushName string) string {

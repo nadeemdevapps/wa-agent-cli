@@ -628,17 +628,36 @@ func (c *Client) Logout(ctx context.Context) error {
 	return cli.Logout(ctx)
 }
 
-// Reconnect loop helper.
-func (c *Client) ReconnectWithBackoff(ctx context.Context, minDelay, maxDelay time.Duration, opts ConnectOptions) error {
+// ReconnectAttemptObserver is called after every failed reconnect attempt
+// with the 1-based attempt number, the dial error, and the delay before the
+// next attempt. It lets callers log why reconnecting is failing instead of
+// the loop swallowing every error silently.
+type ReconnectAttemptObserver func(attempt int, err error, nextDelay time.Duration)
+
+// Reconnect loop helper. onAttempt may be nil.
+func (c *Client) ReconnectWithBackoff(ctx context.Context, minDelay, maxDelay time.Duration, opts ConnectOptions, onAttempt ReconnectAttemptObserver) error {
 	opts.AllowQR = false
 	opts.DetachSocket = true
+	return reconnectWithBackoff(ctx, func(ctx context.Context) error {
+		return c.Connect(ctx, opts)
+	}, minDelay, maxDelay, onAttempt)
+}
+
+func reconnectWithBackoff(ctx context.Context, connect func(context.Context) error, minDelay, maxDelay time.Duration, onAttempt ReconnectAttemptObserver) error {
 	delay := minDelay
-	for {
+	for attempt := 1; ; attempt++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := c.Connect(ctx, opts); err == nil {
+		err := connect(ctx)
+		if err == nil {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if onAttempt != nil {
+			onAttempt(attempt, err, delay)
 		}
 		select {
 		case <-ctx.Done():

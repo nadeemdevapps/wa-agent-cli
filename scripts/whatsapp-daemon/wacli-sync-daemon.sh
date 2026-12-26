@@ -11,7 +11,8 @@
 #   wacli-sync-daemon.sh run       # foreground supervisor (debug / external supervisor ke liye)
 #
 # Env overrides: WACLI_BIN, WACLI_STORE_DIR, WACLI_SYNC_PRESENCE (normal|quiet),
-#                WACLI_SYNC_STALE_THRESHOLD, WACLI_SYNC_LOG
+#                WACLI_SYNC_STALE_THRESHOLD, WACLI_SYNC_MAX_RECONNECT,
+#                WACLI_SYNC_STUCK_SECONDS, WACLI_SYNC_LOG
 set -u
 
 BASE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,6 +20,14 @@ BIN="${WACLI_BIN:-$BASE/wacli-call-test}"
 STORE="${WACLI_STORE_DIR:-$HOME/.local/state/wacli}"
 PRESENCE="${WACLI_SYNC_PRESENCE:-quiet}"
 STALE="${WACLI_SYNC_STALE_THRESHOLD:-2m}"
+# Reconnect deadline inside the child: after this long disconnected the
+# child exits (reconnect_gave_up) and this supervisor fresh-starts it.
+# 0 would retry forever in-process, which is how sync used to stay stuck.
+MAX_RECONNECT="${WACLI_SYNC_MAX_RECONNECT:-2m}"
+# Safety net: kill a child whose CONNECTED_STATE says disconnected for
+# longer than this (child should have exited itself at MAX_RECONNECT), or
+# whose state file stopped updating (process wedged). Seconds.
+STUCK_SECONDS="${WACLI_SYNC_STUCK_SECONDS:-180}"
 LOGDIR="$BASE/logs"
 LOG="${WACLI_SYNC_LOG:-$LOGDIR/wacli-sync.log}"
 PIDFILE="$LOGDIR/wacli-sync-daemon.pid"
@@ -42,6 +51,46 @@ supervisor_pid() {
   case "$cmd" in *wacli-sync-daemon.sh*run*) printf '%s\n' "$pid" ;; *) return 1 ;; esac
 }
 
+# Echoes a reason and returns 0 when the sync child looks stuck:
+# CONNECTED_STATE (written every 15s by sync --follow) says disconnected
+# past STUCK_SECONDS, stopped updating, or never appeared. HEARTBEAT is
+# deliberately not used: it only moves on activity, so a quiet healthy
+# session looks stale there.
+child_stuck_reason() {
+  local started="$1" now child_age state="" since="" updated="" field
+  now="$(date +%s)"
+  child_age=$(( now - started ))
+  [ "$child_age" -lt "$STUCK_SECONDS" ] && return 1
+  if [ -f "$STORE/CONNECTED_STATE" ]; then
+    for field in $(cat "$STORE/CONNECTED_STATE" 2>/dev/null); do
+      case "$field" in
+        state=*) state="${field#state=}" ;;
+        since=*) since="$(date -d "${field#since=}" +%s 2>/dev/null || echo 0)" ;;
+        updated=*) updated="$(date -d "${field#updated=}" +%s 2>/dev/null || echo 0)" ;;
+      esac
+    done
+  fi
+  if [ -z "$state" ]; then
+    echo "CONNECTED_STATE missing/unreadable after ${child_age}s"
+    return 0
+  fi
+  if [ "$updated" -gt 0 ] && [ $(( now - updated )) -gt 90 ]; then
+    echo "CONNECTED_STATE not updated for $(( now - updated ))s (state=$state)"
+    return 0
+  fi
+  if [ "$state" = "disconnected" ] && [ "$since" -gt 0 ]; then
+    # A since from before this child started belongs to the previous
+    # process; count from child start in that case.
+    local from="$since"
+    [ "$from" -lt "$started" ] && from="$started"
+    if [ $(( now - from )) -gt "$STUCK_SECONDS" ]; then
+      echo "disconnected for $(( now - from ))s (threshold ${STUCK_SECONDS}s)"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 rotate_log() {
   local size=0
   [ -f "$LOG" ] && size="$(stat -c%s "$LOG" 2>/dev/null || echo 0)"
@@ -63,7 +112,7 @@ run_supervisor() {
   local child="" stopping=0 backoff=5 started elapsed rc
   trap 'stopping=1; [ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true' TERM INT
 
-  log "supervisor start pid=$$ bin=$BIN store=$STORE presence=$PRESENCE stale=$STALE"
+  log "supervisor start pid=$$ bin=$BIN store=$STORE presence=$PRESENCE stale=$STALE max_reconnect=$MAX_RECONNECT stuck_seconds=$STUCK_SECONDS"
   while [ "$stopping" -eq 0 ]; do
     if [ -f "$STORE/SESSION_REVOKED" ]; then
       # Alert queue ka akela writer alert listener hai (marker dekh kar
@@ -79,14 +128,43 @@ run_supervisor() {
     fi
     rotate_log
     started="$(date +%s)"
-    # --max-reconnect 0 = unlimited reconnect; --events = NDJSON lifecycle log mein.
+    # --max-reconnect: itni dair disconnected rehne par child khud exit
+    # kar jata hai (reconnect_gave_up) taake yahan fresh start ho; pehle
+    # 0 (unlimited) tha aur child andar hi atka rehta tha.
+    # --events = NDJSON lifecycle log mein.
     # NOTE: koi --download-media nahi (default off), koi webhook nahi.
     "$BIN" --store "$STORE" --events sync --follow \
-      --max-reconnect 0 \
+      --max-reconnect "$MAX_RECONNECT" \
       --stale-threshold "$STALE" \
       --presence-mode "$PRESENCE" >>"$LOG" 2>&1 &
     child=$!
     log "sync child start pid=$child"
+    # Poll instead of a plain wait so a stuck-but-alive child (disconnected
+    # past the threshold, or state file frozen) gets killed and
+    # fresh-started instead of looking healthy forever.
+    while kill -0 "$child" 2>/dev/null; do
+      if [ "$stopping" -eq 0 ]; then
+        local reason=""
+        if reason="$(child_stuck_reason "$started")"; then
+          log "sync child stuck ($reason); killing pid=$child for fresh restart"
+          kill -TERM "$child" 2>/dev/null || true
+          local i
+          for i in $(seq 1 20); do
+            kill -0 "$child" 2>/dev/null || break
+            sleep 0.5
+          done
+          if kill -0 "$child" 2>/dev/null; then
+            log "sync child pid=$child TERM par nahi ruka; SIGKILL"
+            kill -KILL "$child" 2>/dev/null || true
+          fi
+          break
+        fi
+      fi
+      sleep 5 &
+      local poller=$!
+      wait "$poller" 2>/dev/null || true
+      kill "$poller" 2>/dev/null || true
+    done
     wait "$child"
     rc=$?
     child=""
@@ -164,6 +242,7 @@ cmd_status() {
   echo "store: $STORE"
   echo "log:   $LOG"
   [ -f "$STORE/HEARTBEAT" ] && echo "heartbeat: $(cat "$STORE/HEARTBEAT")"
+  [ -f "$STORE/CONNECTED_STATE" ] && echo "connected_state: $(cat "$STORE/CONNECTED_STATE")"
   [ -f "$STORE/LOCK" ] && { echo "store LOCK:"; sed 's/^/  /' "$STORE/LOCK"; }
   [ -f "$STORE/SESSION_REVOKED" ] && echo "SESSION_REVOKED marker maujood hai"
   if [ -f "$LOG" ]; then
