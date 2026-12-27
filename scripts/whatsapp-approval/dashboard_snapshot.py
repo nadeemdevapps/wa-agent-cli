@@ -92,10 +92,10 @@ def build_snapshot(queue: Path = aq.QUEUE) -> dict:
             "id": rec["id"],
             "chat_name": rec["chat_name"],
             "tier": rec["tier"],
-            "created_at": rec.get("created_at"),
-            "created_at_iso": iso_pkt(rec.get("created_at")),
-            "expires_at": rec.get("expires_at"),
-            "expires_at_iso": iso_pkt(rec.get("expires_at")),
+            "created_at": iso_pkt(rec.get("created_at")),
+            "created_at_ts": rec.get("created_at"),
+            "expires_at": iso_pkt(rec.get("expires_at")),
+            "expires_at_ts": rec.get("expires_at"),
             "revision": rec.get("revision", 1),
             "incoming": [{"text": p, "quoted": inc.get("quoted"),
                           "time": inc.get("time_pkt")}
@@ -105,7 +105,7 @@ def build_snapshot(queue: Path = aq.QUEUE) -> dict:
         })
         pending_items.append({
             "chat_name": rec["chat_name"],
-            "kind": "draft",
+            "kind": "reply",
             "label": ("Approval chahiye" if rec["tier"] == "approval_only"
                       else "Draft pending hai"),
             "time": iso_pkt(rec.get("created_at")),
@@ -136,6 +136,10 @@ def build_snapshot(queue: Path = aq.QUEUE) -> dict:
                         "Abhi rehne do, baad mein dekhenge"],
         }],
         "summary": {
+            "text": (f"{counts['pending']} drafts approval ke liye pending hain "
+                     f"({counts['approval_only']} approval lazmi, {counts['draft']} aam). "
+                     f"Aaj {counts['sent_today']} bheje, {counts['rejected_today']} reject, "
+                     f"{counts['expired_today']} expire hue."),
             **counts,
             "sync_state": sync["state"],
             "oldest_pending_at": iso_pkt(
