@@ -36,6 +36,8 @@ class ListenerTest(unittest.TestCase):
         listener.STATE = os.path.join(d, "alerts", "listener-state.json")
         listener.LOG = os.path.join(d, "logs", "listener.log")
         listener.LIVE_FILE = os.path.join(d, "live-window.json")
+        listener.DELEGATE_SOCKET = os.path.join(d, "no-daemon.sock")
+        listener._jid_cache.clear()
         listener._live_cache.update(mtime=None, data=None)
         listener._reset_own_cache()
         self.conn = sqlite3.connect(listener.DB)
@@ -203,8 +205,10 @@ class ListenerTest(unittest.TestCase):
         def fake_seen(argv):
             seen_calls.append(argv)
             return 0, json.dumps({"receipts": 1}), ""
-        listener.scan(self.conn, self.state, now=NOW)
-        # Deadline = now: debounce ka wait bilkul nahi.
+        listener.scan(self.conn, self.state, now=NOW, seen_runner=fake_seen)
+        # Seen scan mein hi ja chuka, flush se pehle.
+        self.assertEqual(len(seen_calls), 1)
+        # Deadline = now: debounce ka wait bilkul nahi, seen dobara nahi.
         self.assertEqual(listener.flush_due(
             self.conn, self.state, now=NOW, seen_runner=fake_seen), 1)
         (a,) = self.queue()
@@ -236,24 +240,27 @@ class ListenerTest(unittest.TestCase):
 
 
     def test_live_flush_hash_mismatch_no_seen_no_note(self):
-        # Window doosri chat par switch: pehli chat ko seen/note nahi
+        # Window doosri chat par switch: seen scan par usi waqt gaya tha
+        # jab window isi chat ki thi (wapas nahi ho sakta), lekin flush
+        # par doosra seen ya doosri chat ka note nahi jata.
         self.write_live(chat=OTHER)
         self.add(chat=OTHER, chat_name="Ali", text="live hello")
-        listener.scan(self.conn, self.state, now=NOW)
-        self.write_live(chat="15550000099@s.whatsapp.net",
-                        note="doosri chat ki hidayat")
         seen_calls = []
         def fake_seen(argv):
             seen_calls.append(argv)
             return 0, json.dumps({"receipts": 1}), ""
-        # Pending deadline guzarne par flush: live false, seen nahi gaya
+        listener.scan(self.conn, self.state, now=NOW, seen_runner=fake_seen)
+        self.assertEqual(len(seen_calls), 1)
+        self.write_live(chat="15550000099@s.whatsapp.net",
+                        note="doosri chat ki hidayat")
         self.assertEqual(listener.flush_due(
             self.conn, self.state, now=NOW + 1,
             seen_runner=fake_seen), 1)
         (a,) = self.queue()
         self.assertFalse(a["live"])
         self.assertIsNone(a["live_note"])
-        self.assertEqual(seen_calls, [])
+        self.assertEqual(len(seen_calls), 1)  # flush par dobara nahi
+        self.assertEqual(a["seen_receipts"], 1)
 
     def test_pending_then_live_on_immediate_flush(self):
         # Pehle message pending (45s), phir live-on: foran flush + seen
@@ -287,13 +294,56 @@ class ListenerTest(unittest.TestCase):
     def test_live_seen_failure_flagged(self):
         self.write_live(chat=OTHER)
         self.add(chat=OTHER, chat_name="Ali", text="hello")
-        listener.scan(self.conn, self.state, now=NOW)
         def fail_seen(argv):
             return 1, "", "boom"
+        listener.scan(self.conn, self.state, now=NOW, seen_runner=fail_seen)
+        # Flush par ek retry, phir bhi fail to flag.
         self.assertEqual(listener.flush_due(
             self.conn, self.state, now=NOW, seen_runner=fail_seen), 1)
         (a,) = self.queue()
         self.assertTrue(a["seen_failed"])
+
+    def test_seen_via_socket_direct(self):
+        # Daemon socket par seedha request: subprocess spawn nahi.
+        import socket as socket_mod
+        import threading
+        sock_path = os.path.join(self.tmp.name, "delegate.sock")
+        listener.DELEGATE_SOCKET = sock_path
+        got = []
+        srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+        def serve():
+            conn, _ = srv.accept()
+            data = b""
+            while b"\n" not in data:
+                data += conn.recv(65536)
+            got.append(json.loads(data))
+            conn.sendall(b'{"ok": true, "receipts": 2}\n')
+            conn.close()
+        th = threading.Thread(target=serve)
+        th.start()
+        receipts, latency = listener.mark_seen_live(OTHER, "msg-1")
+        th.join(5)
+        srv.close()
+        self.assertEqual(receipts, 2)
+        self.assertEqual(got[0]["kind"], "mark_read_through")
+        self.assertEqual(got[0]["through_message_id"], "msg-1")
+        self.assertTrue(got[0]["receipts"])
+
+    def test_event_watcher_wakes_on_wal_change(self):
+        watcher = listener.EventWatcher()
+        if watcher.fd is None:
+            self.skipTest("inotify available nahi")
+        import threading
+        def touch():
+            time.sleep(0.05)
+            with open(listener.DB + "-wal", "a") as f:
+                f.write("x")
+        threading.Thread(target=touch).start()
+        t0 = time.time()
+        self.assertTrue(watcher.wait(5))
+        self.assertLess(time.time() - t0, 1.0)
 
     # --- session band / revoke ---
 

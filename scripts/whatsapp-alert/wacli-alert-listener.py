@@ -44,10 +44,11 @@ chat ke liye handling window de (`approval_queue.py live-on --chat X
 --minutes N`), to `live-window.json` (0600, sirf chat naam + hash +
 expiry + note; number/JID kabhi nahi) mein entry banti hai. Us chat ke
 incoming par debounce ZERO hai: message DB mein aate hi listener usi
-scan mein seen (mark-read --receipts --through-message-id) bhej kar
-alert queue mein daal deta hai (`live: true`). Wajah: Muse hook ka
-minimum poll 5s hai, agent wake us se tez ho hi nahi sakta — seen is
-liye listener khud karta hai taake seen <2s mein ho, aur agent reply
+scan mein seen sab se pehle bhej kar (inotify wake, daemon delegate
+socket seedha, subprocess sirf fallback) alert queue mein daal deta
+hai (`live: true`). Wajah: Muse hook ka minimum poll 5s hai, agent
+wake us se tez ho hi nahi sakta — seen is liye listener khud karta
+hai (measured DB-insert se seen socket tak <1ms), aur agent reply
 fast pipeline (typing 3-4s) se total 10-15s ke andar de. Window expiry
 par khud khatam; aam chats ka 45/15s debounce waisa hi rehta hai.
 Live chat mein owner khud reply kar de to alert phir bhi cancel.
@@ -56,7 +57,10 @@ import hashlib
 import json
 import os
 import re
+import select
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -81,6 +85,10 @@ LIVE_FILE = os.environ.get("WACLI_LIVE_WINDOW_FILE",
                            os.path.join(BASE, "live-window.json"))
 WACLI_BIN = os.environ.get("WACLI_BIN",
                            os.path.join(BASE, "wacli-call-test"))
+# Sync daemon ka delegate socket (store dir mein .send.sock). Seen seedha
+# yahan jata hai — subprocess spawn (~18ms) bhi nahi, measured ~1ms.
+DELEGATE_SOCKET = os.environ.get(
+    "WACLI_DELEGATE_SOCKET", os.path.join(os.path.dirname(DB), ".send.sock"))
 IMPORTANT_NAMES = [s.strip() for s in
                    os.environ.get("WACLI_ALERT_IMPORTANT_NAMES", "🫠,Close Contact").split(",")
                    if s.strip()]
@@ -135,18 +143,65 @@ def load_live_window(now=None):
     return data
 
 
+def _seen_via_socket(jid, msg_id, timeout=8.0):
+    """Daemon delegate socket par seedha mark-read request. Return
+    receipts count, ya None agar daemon ne mana kiya. Connect hi na ho
+    to ConnectionError uthata hai taake caller subprocess fallback le
+    sakay (request daemon tak gaya hi nahi, duplicate ka sawal nahi)."""
+    req = {"version": 1,
+           "kind": "mark_read_through" if msg_id else "mark_read_receipts",
+           "to": jid, "read": True, "receipts": True,
+           "timeout_ms": int(timeout * 1000),
+           "deadline_unix_ms": int((time.time() + timeout) * 1000)}
+    if msg_id:
+        req["through_message_id"] = msg_id
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(DELEGATE_SOCKET)  # fail = daemon/socket nahi
+    except OSError as e:
+        sock.close()
+        raise ConnectionError(str(e)) from e
+    try:
+        sock.sendall((json.dumps(req) + "\n").encode())
+        data = b""
+        while b"\n" not in data:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        sock.close()
+    resp = json.loads(data.decode())
+    if not resp.get("ok"):
+        return None
+    return int(resp.get("receipts") or 0)
+
+
 def mark_seen_live(jid, msg_id, runner=None):
     """Live window mein seen foran: exact incoming tak read receipts.
-    JID sirf argv/memory mein hai, log/queue mein kabhi nahi.
+    JID sirf memory/socket mein hai, log/queue mein kabhi nahi.
     Return (receipts_count ya None, latency_ms). receipts=0 ka matlab
     aam tor par ye hai ke chat pehle se read thi (phone par seen ho
     chuka tha ya unread_count pehle hi 0 tha) — sender ko blue ticks
-    pehle hi mil chuke hote hain, ye failure nahi hai."""
+    pehle hi mil chuke hote hain, ye failure nahi hai.
+
+    Rasta: daemon delegate socket seedha (measured ~1ms, subprocess
+    spawn ~18ms tha). Socket connect hi na ho to purana subprocess
+    fallback, taake daemon socket band honay par bhi seen jaye."""
+    t0 = time.time()
+    if runner is None:
+        try:
+            receipts = _seen_via_socket(jid, msg_id)
+            return receipts, int((time.time() - t0) * 1000)
+        except ConnectionError:
+            pass  # socket nahi mila, subprocess fallback neeche
+        except (OSError, ValueError, AttributeError, TypeError):
+            return None, int((time.time() - t0) * 1000)
     argv = [WACLI_BIN, "chats", "mark-read", "--chat", jid,
             "--receipts", "--json"]
     if msg_id:
         argv += ["--through-message-id", msg_id]
-    t0 = time.time()
     try:
         if runner is not None:
             rc, out, _err = runner(argv)
@@ -404,8 +459,11 @@ def is_important(sender, chat_name):
     return any(name in hay for name in IMPORTANT_NAMES)
 
 
-def scan(conn, state, now=None):
-    """Naye messages pending batches mein daalo / reply par cancel karo."""
+def scan(conn, state, now=None, seen_runner=None):
+    """Naye messages pending batches mein daalo / reply par cancel karo.
+    Live chat ka message milte hi seen SAB SE PEHLE jata hai — preview,
+    state save aur flush ke checks us ke baad hain, seen un ka wait
+    nahi karta."""
     now = time.time() if now is None else now
     load_seen(state)
     conn.row_factory = sqlite3.Row
@@ -420,7 +478,8 @@ def scan(conn, state, now=None):
         (state["watermark_rowid"],)).fetchall()
     if not rows:
         return 0
-    own = own_ids(conn, now)
+    own = None  # lazy: sirf group/preview ko chahiye, seen ko nahi
+    live_window = load_live_window(now)
     pending = state.setdefault("pending", {})
     changed = 0
     for row in rows:
@@ -451,20 +510,32 @@ def scan(conn, state, now=None):
         if row["msg_id"] in state.get("_seen", []):
             continue  # crash ke baad duplicate rokna
         is_group = jid.endswith("@g.us")
+        is_live = bool(live_window
+                       and live_window.get("chat_hash") == key
+                       and not is_group)
+        seen_receipts = seen_latency_ms = None
+        if is_live:
+            # SEEN SAB SE PEHLE. Baqi sab (preview, batch, state save)
+            # is ke baad hai.
+            seen_receipts, seen_latency_ms = mark_seen_live(
+                jid, row["msg_id"], runner=seen_runner)
+            log(f"live seen receipts={seen_receipts} "
+                f"latency_ms={seen_latency_ms}")
         reasons = []
         if is_group:
+            if own is None:
+                own = own_ids(conn, now)
             # Group ke aam messages alert nahi — sirf @mention ya
             # owner ke message par quote-reply.
             reasons = group_alert_reasons(conn, row, own)
             if not reasons:
                 continue
+        if own is None:
+            own = own_ids(conn, now)
         sender = (row["sender_name"] or row["chat_name"] or "Unknown").strip() or "Unknown"
         if sum(ch.isdigit() for ch in sender) >= 7:
             sender = "Unknown"  # unsaved contact ka number naam ki jagah aa sakta hai
         important = is_important(sender, row["chat_name"])
-        live = load_live_window(now)
-        is_live = bool(live and live.get("chat_hash") == key
-                       and not is_group)
         wait = 0.0 if is_live else (
             IMPORTANT_DEBOUNCE_SECS if important else DEBOUNCE_SECS)
         p = pending.get(key)
@@ -487,6 +558,11 @@ def scan(conn, state, now=None):
         p["last_rowid"] = row["rowid"]
         p["ts"] = row["ts"]
         p["live"] = bool(p.get("live") or is_live)
+        if is_live and seen_receipts is not None:
+            # Seen scan mein ja chuka; flush dobara nahi bhejega.
+            p["seen_sent"] = True
+            p["seen_receipts"] = seen_receipts
+            p["seen_latency_ms"] = seen_latency_ms
         # Timer reset, lekin pehle message se max cap.
         p["deadline"] = min(now + wait, p["first_seen_wall"] + MAX_DEBOUNCE_SECS)
         changed += 1
@@ -496,11 +572,19 @@ def scan(conn, state, now=None):
     return changed
 
 
+_jid_cache = {}
+
+
 def resolve_jid(conn, key):
-    """Hash se chat_jid wapas dhoondo (state mein number/JID store nahi hota)."""
+    """Hash se chat_jid wapas dhoondo (state mein number/JID store nahi
+    hota; cache sirf memory mein hai). Full UNION scan measured ~37ms
+    tha — cache ke baad ye seen/flush ke raste mein nahi ata."""
+    if key in _jid_cache:
+        return _jid_cache[key]
     for (jid,) in conn.execute(
             "SELECT jid FROM chats UNION SELECT DISTINCT chat_jid FROM messages"):
         if jid and chat_key(jid) == key:
+            _jid_cache[key] = jid
             return jid
     return None
 
@@ -556,11 +640,12 @@ def flush_due(conn, state, now=None, seen_runner=None):
         # ghalat seen/note nahi jata.
         live = bool(p.get("live")) and bool(
             window and window.get("chat_hash") == key)
-        seen_receipts = seen_latency_ms = None
-        if live and jid:
-            # Live window: seen listener khud foran bhejta hai (hook ka
-            # 5s poll agent ko is se tez jaga hi nahi sakta). Seen-cancel
-            # yahan nahi lagta — seen hamari apni karwai hai.
+        seen_receipts = p.get("seen_receipts")
+        seen_latency_ms = p.get("seen_latency_ms")
+        if live and jid and not p.get("seen_sent"):
+            # Seen scan mein nahi gaya tha (message pending tha, phir
+            # live-on hua, ya scan wala seen fail hua): ab bhej do.
+            # Seen-cancel yahan nahi lagta — seen hamari apni karwai hai.
             seen_receipts, seen_latency_ms = mark_seen_live(
                 jid, p["msg_ids"][-1] if p["msg_ids"] else None,
                 runner=seen_runner)
@@ -588,7 +673,7 @@ def flush_due(conn, state, now=None, seen_runner=None):
             "msg_id": p["msg_ids"][-1] if p["msg_ids"] else None,
             "live": live,
             "live_note": window.get("note") if live and window else None,
-            "seen_failed": bool(live and seen_receipts is None),
+            "seen_failed": bool(p.get("live") and seen_receipts is None),
             "seen_receipts": seen_receipts,
             "seen_latency_ms": seen_latency_ms,
             "incoming_ts": p["ts"],
@@ -668,6 +753,65 @@ def check_session_revoked(state, now=None):
     return True
 
 
+class EventWatcher:
+    """inotify par DB/WAL + live-window tabdeeli ka foran pata.
+
+    Purana tareeqa 0.5s poll tha: message DB mein land honay ke baad
+    seen tak ausatan 250ms, worst 500ms sirf poll mein jata tha.
+    inotify event millisecond mein jaagta hai. inotify na mile
+    (non-Linux) to fd None rehta hai aur caller puranay poll par
+    wapas jata hai — behavior waisa hi, sirf seen late."""
+
+    # IN_MODIFY | IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_ATTRIB
+    _MASK = 0x0002 | 0x0100 | 0x0080 | 0x0200 | 0x0004
+
+    def __init__(self):
+        self.fd = None
+        self._names = {os.path.basename(DB), os.path.basename(DB) + "-wal",
+                       os.path.basename(DB) + "-shm",
+                       os.path.basename(LIVE_FILE),
+                       os.path.basename(SESSION_REVOKED_FILE)}
+        try:
+            import ctypes
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            fd = libc.inotify_init1(0o4000)  # IN_NONBLOCK
+            if fd < 0:
+                return
+            for d in {os.path.dirname(DB) or ".",
+                      os.path.dirname(LIVE_FILE) or "."}:
+                libc.inotify_add_watch(fd, d.encode(), self._MASK)
+            self.fd = fd
+        except (OSError, AttributeError):
+            self.fd = None
+
+    def wait(self, timeout):
+        """Relevant file change par True, timeout par False."""
+        if self.fd is None:
+            time.sleep(max(0.0, timeout))
+            return False
+        try:
+            r, _, _ = select.select([self.fd], [], [], max(0.0, timeout))
+        except (OSError, ValueError):
+            time.sleep(max(0.0, timeout))
+            return False
+        if not r:
+            return False
+        hit = False
+        try:
+            data = os.read(self.fd, 65536)
+        except OSError:
+            return False
+        # struct inotify_event {int wd; uint32 mask, cookie, len; char name[]}
+        off = 0
+        while off + 16 <= len(data):
+            _wd, _mask, _cookie, nlen = struct.unpack_from("iIII", data, off)
+            name = data[off + 16:off + 16 + nlen].split(b"\0")[0]
+            if name.decode("utf-8", "replace") in self._names:
+                hit = True
+            off += 16 + nlen
+        return hit
+
+
 def wal_signature():
     sig = []
     for p in (DB + "-wal", DB):
@@ -711,8 +855,20 @@ def main():
     sig = wal_signature()
     last_scan = 0.0
     last_session_check = time.time()
+    watcher = EventWatcher()
+    log(f"event watcher inotify={'on' if watcher.fd is not None else 'off (poll fallback)'}")
     while True:
-        time.sleep(0.5)
+        # Agli deadline / session check / safety scan tak so jao;
+        # DB/WAL ya live-window change inotify se foran jaga deta hai.
+        now = time.time()
+        deadlines = [p["deadline"] for p in state.get("pending", {}).values()]
+        timeout = 30.0 - (now - last_scan) if last_scan else 0.0
+        timeout = min(timeout, 2.0 - (now - last_session_check))
+        if deadlines:
+            timeout = min(timeout, min(deadlines) - now)
+        if watcher.fd is None:
+            timeout = min(timeout, 0.5)  # purana poll fallback
+        watcher.wait(max(0.0, timeout))
         # Session revoke par WAL event zaroori nahi (daemon ruk jata
         # hai), is liye marker har 2s alag se check hota hai.
         if time.time() - last_session_check >= 2:

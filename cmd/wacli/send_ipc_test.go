@@ -917,6 +917,43 @@ func TestDelegatedChatStateDoesNotWaitForSendQueue(t *testing.T) {
 	}
 }
 
+func TestDelegatedMarkReadDoesNotWaitForSendQueue(t *testing.T) {
+	// A seen must leave immediately: neither an in-flight send holding
+	// the slot nor send spacing may delay read receipts.
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+	if err := clientConn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("set client deadline: %v", err)
+	}
+	sendSlot := make(chan struct{}, 1) // empty: an earlier send owns it
+	executed := make(chan sendDelegateRequest, 1)
+	receipts := 1
+	go handleSendDelegateConn(context.Background(), serverConn, func(_ context.Context, req sendDelegateRequest) (sendDelegateResponse, error) {
+		executed <- req
+		return sendDelegateResponse{OK: true, Chat: req.To, Action: "mark-read", Receipts: &receipts}, nil
+	}, sendSlot, newSendPacer(sendSpacing{min: time.Second, max: time.Second}))
+
+	read := true
+	req := sendDelegateRequest{
+		Version: sendDelegateVersion, Kind: markReadThroughKind,
+		To: "123@s.whatsapp.net", Read: &read, Receipts: true,
+		ThroughMessageID: "msg-1",
+	}
+	if err := json.NewEncoder(clientConn).Encode(req); err != nil {
+		t.Fatalf("encode request: %v", err)
+	}
+	var resp sendDelegateResponse
+	if err := json.NewDecoder(clientConn).Decode(&resp); err != nil {
+		t.Fatalf("mark-read waited behind the send queue: %v", err)
+	}
+	if !resp.OK || resp.Receipts == nil || *resp.Receipts != 1 {
+		t.Fatalf("response = %+v, want mark-read receipts=1", resp)
+	}
+	if got := <-executed; got.Kind != markReadThroughKind {
+		t.Fatalf("executed kind = %q, want %q", got.Kind, markReadThroughKind)
+	}
+}
+
 func TestDelegatedChatStateExtendsIPCDeadlineThroughResponse(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	trackedServerConn := &deadlineRecordingConn{Conn: serverConn}

@@ -101,9 +101,16 @@ jaye to pehli chat ko ghalat seen/note nahi jata. Message pending ho
 phir live-on ho to deadline foran recompute hoti hai. Kharab live
 file listener nahi girati, expiry 240 minute clamp hai. Wajah: Muse
 hook ka minimum poll 5 second hai, agent wake us se tez mumkin nahi —
-seen listener khud karta hai taake seen <2s mein ho. Adaptive delay:
+seen listener khud karta hai. Seen path (2026-12-28): inotify DB/WAL
+event par listener foran jaagta hai (purana 0.5s poll khatam), scan
+mein live message milte hi seen sab se pehle, seedha daemon delegate
+socket par (subprocess spawn nahi; socket na mile to subprocess
+fallback). Daemon mein mark-read send-queue/pacer bypass karta hai.
+Measured: DB insert se seen socket tak 0.61ms (synthetic), Own Secondary par
+socket roundtrip median 0.77ms. WhatsApp network se sender ke phone
+tak blue ticks ka waqt hamaray control mein nahi. Adaptive delay:
 start total 15s tak, continuous total 3-6s (detail approval README).
 owner khud reply kar de to live alert bhi cancel. Window
 expiry/`live-off` par khatam, aam 45/15s debounce waisa hi rehta hai.
 receipts=0 aam tor par matlab chat pehle se read thi (phone seen).
-Env: `WACLI_LIVE_WINDOW_FILE`, `WACLI_BIN`.
+Env: `WACLI_LIVE_WINDOW_FILE`, `WACLI_BIN`, `WACLI_DELEGATE_SOCKET`.
