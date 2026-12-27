@@ -85,19 +85,25 @@ Test: `python3 -m unittest test_wacli_alert_listener` (simulated DB,
 fake numbers — group aam message khamosh, PN/LID mention, quote-reply
 dono tareeqay, batch/reply-cancel/seen-cancel, session dedupe/reset).
 
-## Live handling window (2026-12-28)
+## Live handling window (2026-12-28, audit fixes same day)
 
 owner kisi chat ki handling window de to `approval_queue.py live-on
 --chat X --minutes N [--note "..."]` se `live-window.json` (0600, sirf
-chat naam + hash + expiry + note; number/JID kabhi nahi) banta hai.
-Us chat ke incoming par debounce zero hai: listener message DB mein
-aate hi seen (`chats mark-read --receipts --through-message-id <id>`)
-bhej kar `live: true`, `live_note`, `seen_receipts`,
-`seen_latency_ms`, `msg_id`, `incoming_ts` ke saath alert queue mein
-daalta hai. Wajah: Muse hook ka minimum poll 5 second hai, agent wake
-us se tez mumkin nahi — seen listener khud karta hai taake seen <2s
-mein ho, agent fast pipeline (typing 3-4s) se reply total 10-15s ke
-andar de. owner khud reply kar de to live alert bhi cancel. Window
+chat naam + hash + tier + expiry + note; number/JID kabhi nahi) banta
+hai. Abhi live mode sirf `live_allowed` chat (Close Contact) ke liye hai,
+baqi par `--force` lazmi. Us chat ke incoming par debounce zero hai:
+listener message DB mein aate hi seen
+(`chats mark-read --receipts --through-message-id <id>`) bhej kar
+`live: true`, `live_note`, `seen_receipts`, `seen_latency_ms`,
+`seen_failed`, `msg_id`, `incoming_ts` ke saath alert queue mein
+daalta hai. Flush par chat-hash match lazmi hai — window switch ho
+jaye to pehli chat ko ghalat seen/note nahi jata. Message pending ho
+phir live-on ho to deadline foran recompute hoti hai. Kharab live
+file listener nahi girati, expiry 240 minute clamp hai. Wajah: Muse
+hook ka minimum poll 5 second hai, agent wake us se tez mumkin nahi —
+seen listener khud karta hai taake seen <2s mein ho. Adaptive delay:
+start total 15s tak, continuous total 3-6s (detail approval README).
+owner khud reply kar de to live alert bhi cancel. Window
 expiry/`live-off` par khatam, aam 45/15s debounce waisa hi rehta hai.
 receipts=0 aam tor par matlab chat pehle se read thi (phone seen).
 Env: `WACLI_LIVE_WINDOW_FILE`, `WACLI_BIN`.

@@ -56,16 +56,25 @@ Examples:
   approval_queue.py send aq-abc123 --dry-run   # approved draft, kuch nahi jata
 
 Live handling window (2026-12-28): owner kisi chat ki handling window
-de to `live-on --chat X --minutes N [--note "..."]` chalao. Listener us
-chat par zero-debounce + foran seen karta hai, hook agent ko jagata hai,
-agent `live-reply --chat X --draft "..." --msg-id <id>` se fast pipeline
-(typing 3-4s, seen-pause 0) mein jawab deta hai — draft/approval nahi,
-kyunke window hi owner ki authorisation hai. `live-off` / expiry par
-sab purani halat (45/15s debounce, Level 2) par wapas. Window file
+de to `live-on --chat X --minutes N [--note "..."]` chalao. Abhi live
+mode sirf us chat ke liye hai jis ki tiers entry mein `live_allowed`
+true ho (Close Contact); doosri chat/group/self/alert_only par `--force`
+lazmi hai. Listener us chat par zero-debounce + foran seen karta hai,
+agent `live-reply --chat X --draft "..." --msg-id <id>` se jawab deta
+hai — msg-id lazmi, stale/duplicate par fail-closed, draft/approval
+nahi kyunke window hi authorisation hai. Adaptive delay: conversation
+start par typing 1.6-2.6s (total ~15s tak), continuous conversation
+(aakhri exchange LIVE_CONTINUOUS_WINDOW_SECS=600 ke andar) mein typing
+0.7-1.2s pehla bubble, baad walay aur kam (total 3-6s target).
+`live-off` / expiry par sab purani halat par wapas. Window file
 live-window.json (0600) mein sirf chat naam + hash + expiry + note hai.
+Dashboard-excluded chat (tiers entry `dashboard_excluded`, Close Contact)
+dashboard snapshot/decision mein kabhi nahi aati — main chat manage
+karta hai; queue record mehfooz rehta hai.
 
 Env: WACLI_APPROVAL_QUEUE, WACLI_TIERS_FILE, WACLI_DB, WHATSAPP_SEND_PY,
-WACLI_LIVE_WINDOW_FILE.
+WACLI_LIVE_WINDOW_FILE, WACLI_LIVE_SENT_LOG, WACLI_ALERT_QUEUE,
+LIVE_CONTINUOUS_WINDOW_SECS.
 """
 from __future__ import annotations
 
@@ -125,6 +134,24 @@ VERIFY_TIMEOUT_SECS = 30       # sent bubbles thread mein confirm karna
 MAX_BUBBLES = 10
 MAX_BUBBLE_CHARS = 4000
 DECISIONS = ("approve", "reject", "edit_approve")
+# Adaptive live delay thresholds (owner 2026-12-28): start par total
+# 15s tak theek, continuous conversation mein total 3-6s. Seen hamesha
+# listener foran bhejta hai; yahan sirf typing profile badalta hai.
+LIVE_CONTINUOUS_WINDOW_SECS = int(os.environ.get(
+    "LIVE_CONTINUOUS_WINDOW_SECS", "600"))
+LIVE_PROFILES = {
+    # mode: (min_typing, max_typing, chars_per_sec, bubble_gap,
+    #        min_typing_next, max_typing_next)
+    "start": (1.6, 2.6, 45, 0.25, 1.0, 1.6),
+    "continuous": (0.7, 1.2, 70, 0.15, 0.4, 0.7),
+}
+LIVE_SENT_LOG = Path(os.environ.get(
+    "WACLI_LIVE_SENT_LOG", str(LIVE_FILE.parent / "live-sent-log.jsonl")))
+ALERT_QUEUE = Path(os.environ.get(
+    "WACLI_ALERT_QUEUE",
+    str(BASE / "alerts" / "queue.jsonl")
+    if (BASE / "tiers.json").exists() or BASE.name == "whatsapp-agent"
+    else str(BASE / ".." / ".." / ".." / "alerts" / "queue.jsonl")))
 
 
 def now_ts() -> int:
@@ -190,6 +217,26 @@ def resolve_tier(tiers: dict, chat_name: str, sender: str = "",
                 "reason": "unknown_sender"}
     return {"tier": tiers["default_tier"], "matched": None,
             "reason": "default"}
+
+
+def contact_entry(tiers: dict, chat_name: str,
+                  chat_hash: str = "") -> dict | None:
+    """Tiers entry exact naam/alias ya hash se (flags ke liye)."""
+    for c in tiers.get("contacts", []):
+        if chat_hash and c.get("chat_hash") and c["chat_hash"] == chat_hash:
+            return c
+    for c in tiers.get("contacts", []):
+        names = [c.get("name", "")] + list(c.get("aliases", []))
+        if chat_name and any(_exact_match(a, chat_name) for a in names):
+            return c
+    return None
+
+
+def is_dashboard_excluded(chat_name: str, chat_hash: str = "",
+                          tiers: dict | None = None) -> bool:
+    """Dashboard se alag chat (Close Contact): main chat manage karta hai."""
+    entry = contact_entry(tiers or load_tiers(), chat_name, chat_hash)
+    return bool(entry and entry.get("dashboard_excluded"))
 
 
 # ---------------------------------------------------------------- queue I/O
@@ -361,7 +408,7 @@ def redact(text: str, recipient: str) -> str:
 def run_pipeline(rec: dict, recipient: str, dry_run: bool,
                  runner=None, strict: bool = True,
                  timeout: int = SEND_TIMEOUT_SECS,
-                 fast: bool = False) -> tuple[bool, str]:
+                 fast: bool | str = False) -> tuple[bool, str]:
     """Typing pipeline chalao. Strict default hai: seen/typing fail ho
     to message nahi jata (instant-send fingerprint se bachna hai).
     Timeout par uncertain — retry kabhi nahi."""
@@ -370,12 +417,18 @@ def run_pipeline(rec: dict, recipient: str, dry_run: bool,
     if strict:
         argv.append("--strict")
     if fast:
-        # Live window fast path: seen listener pehle hi bhej chuka hai
-        # (pipeline ka seen dobara confirm karta hai, pause 0), typing
-        # 3-4s taake message-arrival se reply total 10-15s ke andar rahe.
-        argv += ["--seen-pause", "0", "--min-typing", "3",
-                 "--max-typing", "4", "--chars-per-sec", "30",
-                 "--bubble-gap", "0.4"]
+        # Live adaptive profile: start typing 1.6-2.6s, continuous
+        # 0.7-1.2s; baad walay bubbles aur kam. Paused sirf aakhri
+        # bubble ke baad (har bubble par subprocess latency nahi).
+        mode = fast if fast in LIVE_PROFILES else "start"
+        mn, mx, cps, gap, mn2, mx2 = LIVE_PROFILES[mode]
+        argv += ["--seen-pause", "0", "--min-typing", str(mn),
+                 "--max-typing", str(mx), "--chars-per-sec", str(cps),
+                 "--bubble-gap", str(gap),
+                 "--min-typing-next", str(mn2),
+                 "--max-typing-next", str(mx2),
+                 "--paused-last-only",
+                 "--post-send-wait", "0"]
     for bubble in rec["draft_bubbles"]:
         argv += ["--message", bubble]
     if dry_run:
@@ -395,7 +448,8 @@ def run_pipeline(rec: dict, recipient: str, dry_run: bool,
 
 
 def check_thread_freshness(rec: dict, recipient_jid: str,
-                           db: Path | None = None) -> tuple[bool, str]:
+                           db: Path | None = None,
+                           require_msg_id: bool = False) -> tuple[bool, str]:
     """Draft ab bhi relevant hai? owner khud reply kar chuka ho
     (own_reply) ya draft ke incoming ke baad naya message aa gaya ho
     (newer_incoming) to stale — send nahi hota.
@@ -412,12 +466,16 @@ def check_thread_freshness(rec: dict, recipient_jid: str,
         try:
             base_ts = None
             exclude_id = ""
+            if require_msg_id and not inc.get("msg_id"):
+                return False, "msg_id_missing"
             if inc.get("msg_id"):
                 row = conn.execute(
                     "SELECT ts FROM messages WHERE chat_jid=? AND msg_id=?",
                     (recipient_jid, inc["msg_id"])).fetchone()
                 if row:
                     base_ts, exclude_id = int(row[0]), inc["msg_id"]
+                elif require_msg_id:
+                    return False, "msg_not_found"
             if base_ts is None and inc.get("ts"):
                 base_ts = int(inc["ts"])
             if base_ts is None:
@@ -461,7 +519,7 @@ def verify_sent(recipient_jid: str, bubbles: list[str], since_ts: int,
             pass
         if time.time() >= deadline:
             return False
-        time.sleep(2)
+        time.sleep(0.5)
 
 
 def validate_bubbles(bubbles) -> list[str] | None:
@@ -499,6 +557,8 @@ _MSG = {
     "failed_bubbles": "Edited message khaali ya bohat lamba hai, "
                       "kuch nahi bheja gaya.",
     "failed_decision": "Decision samajh nahi aya, kuch nahi bheja gaya.",
+    "dashboard_excluded": "Ye chat dashboard se alag hai, main chat "
+                          "mein manage hoti hai. Kuch nahi bheja gaya.",
 }
 
 
@@ -542,6 +602,12 @@ def apply_decision(draft_id: str, revision, decision: str,
             if dirty:
                 save_queue(queue, records)
             return _decision_result("conflict", draft_id, "conflict")
+        if is_dashboard_excluded(rec["chat_name"],
+                                 rec.get("chat_hash") or ""):
+            if dirty:
+                save_queue(queue, records)
+            return _decision_result("failed", draft_id,
+                                    "dashboard_excluded")
         if decision == "reject":
             rec["status"] = "rejected"
             rec["decision"] = {"revision": revision, "decision": decision,
@@ -802,15 +868,30 @@ def _send(rid: str, to: str, dry_run: bool, strict: bool = True) -> int:
             raise SystemExit(
                 f"{rid} {rec['status']} hai — send sirf approved draft ka hota hai; "
                 "pehle approve karo (owner ki approval lazmi)")
+        snapshot = json.loads(json.dumps(rec))
+        # CLI freshness (dashboard jaisi): owner khud reply kar chuka
+        # ho ya naya incoming ho to purana draft nahi jata. DB query
+        # sirf ms leti hai, latency par asar nahi.
+        recipient = to or resolve_recipient(
+            snapshot["chat_name"], snapshot.get("chat_hash") or "")
+        fresh, reason = check_thread_freshness(snapshot, recipient)
+        if not fresh:
+            if reason == "db_error":
+                raise SystemExit("freshness check fail (db) — kuch nahi "
+                                 "bheja, draft approved hi hai")
+            if not dry_run:
+                rec["status"] = "stale"
+                _event(rec, "stale", reason)
+                _scrub_terminal(rec)
+                save_queue(QUEUE, records)
+            raise SystemExit(
+                f"draft stale hai ({reason}) — kuch nahi bheja gaya")
         # Double-send guard: pipeline se pehle 'sending' mark karo.
         # Dry-run asal status nahi badalta.
         if not dry_run:
             rec["status"] = "sending"
             _event(rec, "send_started", "strict" if strict else "no-strict")
             save_queue(QUEUE, records)
-        snapshot = json.loads(json.dumps(rec))
-    recipient = to or resolve_recipient(
-        snapshot["chat_name"], snapshot.get("chat_hash") or "")
     ok, detail = run_pipeline(snapshot, recipient, dry_run, strict=strict)
     if dry_run:
         print(json.dumps({"id": rid, "status": "approved", "dry_run": True,
@@ -853,16 +934,156 @@ def load_live_window(now: float | None = None) -> dict | None:
         return None
     if not isinstance(data, dict) or not data.get("chat_hash"):
         return None
-    if float(data.get("expires_at") or 0) <= now:
+    try:
+        expires = float(data.get("expires_at") or 0)
+        started = float(data.get("started_at") or 0)
+    except (TypeError, ValueError):
+        return None  # kharab file crash na kare, window off samjho
+    # Expiry clamp: window zyada se zyada 240 minute ki ho sakti hai.
+    cap = (started + 240 * 60) if started else (now + 240 * 60)
+    data["expires_at"] = min(expires, cap, now + 240 * 60)
+    if data["expires_at"] <= now:
         return None
     return data
+
+
+def _live_failure_alert(chat_name: str, reason: str) -> None:
+    """Live reply/seen failure main chat tak pohanchay (hook wake).
+    Sirf chat naam + wajah, message content/number kabhi nahi."""
+    try:
+        ALERT_QUEUE.parent.mkdir(parents=True, exist_ok=True)
+        with open(ALERT_QUEUE, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "type": "live_failure", "ts": now_ts(),
+                "sender": chat_name, "preview": reason,
+                "previews": [reason], "count": 1, "seen": False,
+                "group": None, "reasons": ["live_failure"],
+                "alert_text": f"Live reply fail: {chat_name} — {reason}",
+            }, ensure_ascii=False) + "\n")
+        os.chmod(ALERT_QUEUE, 0o600)
+    except OSError:
+        pass
+
+
+def _claim_live_reply(chat_hash: str, msg_id: str) -> bool:
+    """Dedupe: ek incoming msg-id par ek hi live reply. Claim pipeline
+    se pehle lock mein likha jata hai; repeat/retry ruk jata hai.
+    File IO ms mein hai, latency nahi barhti."""
+    LIVE_SENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = LIVE_SENT_LOG.with_suffix(".jsonl.lock")
+    with open(lock_path, "a+") as lf:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            entries = []
+            try:
+                for line in LIVE_SENT_LOG.read_text(
+                        encoding="utf-8").splitlines():
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    if now_ts() - int(e.get("ts") or 0) < 86400:
+                        entries.append(e)
+            except OSError:
+                pass
+            if any(e.get("chat_hash") == chat_hash
+                   and e.get("msg_id") == msg_id for e in entries):
+                return False
+            entries.append({"chat_hash": chat_hash, "msg_id": msg_id,
+                            "ts": now_ts(), "status": "sending"})
+            tmp = LIVE_SENT_LOG.with_suffix(".jsonl.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                for e in entries:
+                    f.write(json.dumps(e) + "\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, LIVE_SENT_LOG)
+            return True
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def _finish_live_reply(chat_hash: str, msg_id: str, ok: bool) -> None:
+    try:
+        entries = [json.loads(l) for l in
+                   LIVE_SENT_LOG.read_text(encoding="utf-8").splitlines()
+                   if l.strip()]
+    except (OSError, ValueError):
+        return
+    for e in entries:
+        if e.get("chat_hash") == chat_hash and e.get("msg_id") == msg_id:
+            e["status"] = "sent" if ok else "failed_uncertain"
+    tmp = LIVE_SENT_LOG.with_suffix(".jsonl.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        for e in entries:
+            f.write(json.dumps(e) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, LIVE_SENT_LOG)
+
+
+def live_mode_for(recipient_jid: str, msg_id: str,
+                  db: Path | None = None) -> tuple[str, str]:
+    """Start ya continuous? Incoming se pehle aakhri exchange dekho:
+    owner ka reply LIVE_CONTINUOUS_WINDOW_SECS ke andar hua ho to
+    continuous (total 3-6s), warna start (total 15s tak)."""
+    db = db or DB
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute(
+                "SELECT ts FROM messages WHERE chat_jid=? AND msg_id=?",
+                (recipient_jid, msg_id)).fetchone()
+            if not row:
+                return "start", "incoming_ts_na_mila"
+            inc_ts = int(row[0])
+            own = conn.execute(
+                "SELECT MAX(ts) FROM messages WHERE chat_jid=? "
+                "AND from_me=1 AND ts<? AND reaction_to_id IS NULL",
+                (recipient_jid, inc_ts)).fetchone()[0]
+            prev_inc = conn.execute(
+                "SELECT MAX(ts) FROM messages WHERE chat_jid=? "
+                "AND from_me=0 AND ts<? AND reaction_to_id IS NULL",
+                (recipient_jid, inc_ts)).fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return "start", "db_error"
+    if own and inc_ts - int(own) <= LIVE_CONTINUOUS_WINDOW_SECS:
+        return "continuous", f"aakhri_reply_{inc_ts - int(own)}s_pehle"
+    if prev_inc and inc_ts - int(prev_inc) <= LIVE_CONTINUOUS_WINDOW_SECS \
+            and own and int(own) >= int(prev_inc) - LIVE_CONTINUOUS_WINDOW_SECS:
+        return "continuous", "recent_exchange"
+    return "start", "gap_ke_baad_pehla"
 
 
 def cmd_live_on(args) -> int:
     if not (1 <= args.minutes <= 240):
         raise SystemExit("--minutes 1 se 240 ke darmiyan rakho")
     recipient = resolve_recipient(args.chat)
+    is_group = recipient.endswith("@g.us")
+    tiers = load_tiers()
+    res = resolve_tier(tiers, args.chat, is_group=is_group,
+                       chat_hash=chat_key(recipient))
+    entry = contact_entry(tiers, args.chat, chat_key(recipient))
+    live_allowed = bool(entry and entry.get("live_allowed"))
+    # Abhi live mode sirf live_allowed chat (Close Contact) ke liye hai.
+    # Doosri chat/group/self/alert_only par --force lazmi (test number
+    # par test bhi --force se hoga taake galti se na lage).
+    if not args.force and (is_group or not live_allowed
+                           or res["tier"] == "alert_only"
+                           or res["reason"] == "self"):
+        raise SystemExit(
+            f"live-on roka gaya: '{args.chat}' tier={res['tier']} "
+            f"({res['reason']}), live_allowed={live_allowed}, "
+            f"group={is_group}. Abhi live mode sirf live_allowed chat "
+            "ke liye hai; owner kahe/test ho to --force do.")
+    existing = load_live_window()
+    warning = None
+    if existing and existing.get("chat_hash") != chat_key(recipient):
+        warning = (f"purani live window '{existing.get('chat_name')}' "
+                   "hat gayi, ab sirf ye chat live hai")
     data = {"chat_name": args.chat, "chat_hash": chat_key(recipient),
+            "tier": res["tier"],
             "started_at": now_ts(),
             "expires_at": now_ts() + int(args.minutes * 60),
             "note": args.note or None}
@@ -872,8 +1093,9 @@ def cmd_live_on(args) -> int:
     os.chmod(tmp, 0o600)
     os.replace(tmp, LIVE_FILE)
     print(json.dumps({"live": True, "chat": args.chat,
-                      "minutes": args.minutes,
-                      "expires_at": data["expires_at"]},
+                      "tier": res["tier"], "minutes": args.minutes,
+                      "expires_at": data["expires_at"],
+                      **({"warning": warning} if warning else {})},
                      ensure_ascii=False))
     return 0
 
@@ -921,20 +1143,32 @@ def cmd_live_reply(args) -> int:
     bubbles = validate_bubbles(args.draft)
     if bubbles is None:
         raise SystemExit("draft bubbles ghalat hain — kuch nahi bheja")
-    if args.msg_id:
-        fresh, reason = check_thread_freshness(
-            {"incoming": {"msg_id": args.msg_id},
-             "created_at": now_ts()}, recipient)
-        if not fresh and reason == "own_reply":
-            raise SystemExit("owner khud reply kar chuke hain — "
-                             "live reply nahi bheja")
+    # Fail-closed: msg-id lazmi, stale/db-error/msg-na-mile sab par rok.
+    fresh, reason = check_thread_freshness(
+        {"incoming": {"msg_id": args.msg_id}, "created_at": now_ts()},
+        recipient, require_msg_id=True)
+    if not fresh:
+        raise SystemExit(f"live reply roka gaya ({reason}) — "
+                         "kuch nahi bheja")
+    mode, mode_reason = (args.mode, "override") if args.mode != "auto" \
+        else live_mode_for(recipient, args.msg_id)
+    if not args.dry_run and not _claim_live_reply(
+            data["chat_hash"], args.msg_id):
+        raise SystemExit("duplicate live reply roka gaya — is incoming "
+                         "par reply pehle ja chuka/claim ho chuka hai")
     rec = {"draft_bubbles": bubbles}
     ok, detail = run_pipeline(rec, recipient, args.dry_run,
-                              strict=True, fast=True)
+                              strict=True, fast=mode)
     verified = False
     if ok and not args.dry_run:
         verified = verify_sent(recipient, bubbles, int(t0))
-    print(json.dumps({"ok": ok, "verified": verified,
+    if not args.dry_run:
+        _finish_live_reply(data["chat_hash"], args.msg_id, ok)
+        if not ok:
+            _live_failure_alert(args.chat,
+                                "pipeline fail, thread check karein")
+    print(json.dumps({"ok": ok, "verified": verified, "mode": mode,
+                      "mode_reason": mode_reason,
                       "latency_ms": int((time.time() - t0) * 1000),
                       "detail": detail[-200:] if not ok else ""},
                      ensure_ascii=False))
@@ -1048,6 +1282,9 @@ def main(argv=None) -> int:
     lo.add_argument("--minutes", type=float, default=30)
     lo.add_argument("--note", default="",
                     help="window ki hidayat (masalan lehja), agent ko alert mein milti hai")
+    lo.add_argument("--force", action="store_true",
+                    help="live_allowed ke ilawa chat/group/self par bhi "
+                         "(sirf owner kahe ya test number test ho to)")
     lo.set_defaults(fn=cmd_live_on)
 
     lf = sub.add_parser("live-off", help="live handling window band karo")
@@ -1057,11 +1294,14 @@ def main(argv=None) -> int:
     ls.set_defaults(fn=cmd_live_status)
 
     lr = sub.add_parser("live-reply",
-                        help="live window mein direct fast reply (typing 3-4s)")
+                        help="live window mein direct reply (adaptive typing)")
     lr.add_argument("--chat", required=True)
     lr.add_argument("--draft", action="append", required=True)
-    lr.add_argument("--msg-id", default="",
-                    help="aakhri incoming id (owner reply kar chuka ho to ruk jao)")
+    lr.add_argument("--msg-id", required=True,
+                    help="aakhri incoming id (lazmi; stale/duplicate par rok)")
+    lr.add_argument("--mode", default="auto",
+                    choices=("auto", "start", "continuous"),
+                    help="adaptive delay mode; auto = system khud pehchane")
     lr.add_argument("--dry-run", action="store_true")
     lr.set_defaults(fn=cmd_live_reply)
 

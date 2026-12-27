@@ -22,7 +22,8 @@ TIERS = {
     "unknown_sender_tier": "alert_only",
     "tier_rules": {},
     "contacts": [
-        {"name": "Close Contact", "aliases": ["🫠"], "tier": "approval_only"},
+        {"name": "Close Contact", "aliases": ["🫠"], "tier": "approval_only",
+         "dashboard_excluded": True, "live_allowed": True},
         {"name": "Sister", "tier": "approval_only"},
         {"name": "Abu Je", "tier": "approval_only"},
         {"name": "Sir Teacher Contact UK Lvl 3", "tier": "approval_only"},
@@ -139,6 +140,14 @@ class ApprovalQueueTest(unittest.TestCase):
 
     # --------------------------------------------------------- lifecycle
     def test_add_edit_approve_dry_run_send(self):
+        # CLI freshness ke liye fake DB (messages khaali = fresh)
+        db = Path(self.tmp.name) / "wacli.db"
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE messages (chat_jid TEXT, msg_id TEXT,"
+                     " ts INTEGER, from_me INTEGER,"
+                     " reaction_to_id TEXT)")
+        conn.commit(); conn.close()
+        self.env["WACLI_DB"] = str(db)
         rid = self.add()
         rec = self.records()[0]
         self.assertEqual(rec["status"], "pending")
@@ -406,7 +415,10 @@ class LiveWindowTest(unittest.TestCase):
         out = json.loads(self.run_cli("live-status").stdout)
         self.assertFalse(out["live"])
         self.run_cli("live-reply", "--chat", "Ali", "--draft", "hi",
-                     expect=1)
+                     "--msg-id", "m1", expect=1)
+        # msg-id lazmi hai (fail-closed): baghair msg-id argparse rokta hai
+        self.run_cli("live-reply", "--chat", "Ali", "--draft", "hi",
+                     expect=2)
 
     def test_live_expired_window_cleaned(self):
         self.live.write_text(json.dumps(
@@ -430,9 +442,162 @@ class LiveWindowTest(unittest.TestCase):
         self.assertTrue(ok)
         argv = seen["argv"]
         self.assertIn("--strict", argv)
-        self.assertEqual(argv[argv.index("--min-typing") + 1], "3")
-        self.assertEqual(argv[argv.index("--max-typing") + 1], "4")
+        self.assertEqual(argv[argv.index("--min-typing") + 1], "1.6")
+        self.assertEqual(argv[argv.index("--max-typing") + 1], "2.6")
+        self.assertIn("--paused-last-only", argv)
         self.assertEqual(argv[argv.index("--seen-pause") + 1], "0")
+
+    # --- audit fixes 2026-12-28: guards/dedupe/fail-closed/adaptive ---
+
+    def _aq(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("aq2", HELPER)
+        aq = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(aq)
+        return aq
+
+    def _fake_db(self, root):
+        db = root / "wacli.db"
+        conn = sqlite3.connect(db)
+        conn.executescript("""
+            CREATE TABLE chats (jid TEXT, name TEXT);
+            CREATE TABLE messages (chat_jid TEXT, msg_id TEXT, ts INTEGER,
+                from_me INTEGER, text TEXT, reaction_to_id TEXT);
+        """)
+        conn.execute("INSERT INTO chats VALUES (?,?)",
+                     ("15550000003@s.whatsapp.net", "🫠"))
+        conn.execute("INSERT INTO chats VALUES (?,?)",
+                     ("15550000009@s.whatsapp.net", "Ali"))
+        conn.execute("INSERT INTO chats VALUES (?,?)",
+                     ("15550000010@g.us", "Class Group"))
+        conn.commit(); conn.close()
+        return db
+
+    def test_live_on_guard_other_chat_and_group(self):
+        root = Path(self.tmp.name)
+        self.env["WACLI_DB"] = str(self._fake_db(root))
+        # Doosri chat bina --force nahi lagti
+        self.run_cli("live-on", "--chat", "Ali", "--minutes", "5", expect=1)
+        self.run_cli("live-on", "--chat", "Class Group", "--minutes", "5",
+                     expect=1)
+        # live_allowed chat (Close Contact) bina force lagti hai, tier echo
+        out = json.loads(self.run_cli(
+            "live-on", "--chat", "🫠", "--minutes", "5").stdout)
+        self.assertTrue(out["live"]); self.assertEqual(out["tier"],
+                                                      "approval_only")
+        # Switch par warning
+        out = json.loads(self.run_cli(
+            "live-on", "--chat", "Ali", "--minutes", "5",
+            "--force").stdout)
+        self.assertIn("warning", out)
+        self.run_cli("live-off")
+
+    def test_corrupt_live_file_no_crash_and_clamp(self):
+        aq = self._aq()
+        aq.LIVE_FILE = self.live
+        self.live.write_text(json.dumps(
+            {"chat_hash": "abc", "expires_at": "kal"}))
+        self.assertIsNone(aq.load_live_window())
+        self.live.write_text(json.dumps(
+            {"chat_hash": "abc", "started_at": int(time.time()),
+             "expires_at": int(time.time()) + 10 * 365 * 86400}))
+        data = aq.load_live_window()
+        self.assertLessEqual(data["expires_at"],
+                             time.time() + 240 * 60 + 5)
+
+    def test_dedupe_claim_once(self):
+        aq = self._aq()
+        aq.LIVE_SENT_LOG = Path(self.tmp.name) / "live-sent-log.jsonl"
+        self.assertTrue(aq._claim_live_reply("hash1", "m1"))
+        self.assertFalse(aq._claim_live_reply("hash1", "m1"))
+        self.assertTrue(aq._claim_live_reply("hash1", "m2"))
+
+    def test_freshness_fail_closed(self):
+        aq = self._aq()
+        root = Path(self.tmp.name)
+        db = self._fake_db(root)
+        jid = "15550000003@s.whatsapp.net"
+        rec = {"incoming": {"msg_id": "na-mila"}, "created_at": 0}
+        self.assertEqual(aq.check_thread_freshness(
+            rec, jid, db=db, require_msg_id=True),
+            (False, "msg_not_found"))
+        rec = {"incoming": {}, "created_at": 0}
+        self.assertEqual(aq.check_thread_freshness(
+            rec, jid, db=db, require_msg_id=True),
+            (False, "msg_id_missing"))
+
+    def test_adaptive_mode_start_vs_continuous(self):
+        aq = self._aq()
+        root = Path(self.tmp.name)
+        db = self._fake_db(root)
+        jid = "15550000003@s.whatsapp.net"
+        now = int(time.time())
+        conn = sqlite3.connect(db)
+        # Start: aakhri reply 2 ghante pehle
+        conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,NULL)",
+                     (jid, "own1", now - 7200, 1, "purana"))
+        conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,NULL)",
+                     (jid, "inc1", now, 0, "hello"))
+        conn.commit()
+        self.assertEqual(aq.live_mode_for(jid, "inc1", db=db)[0], "start")
+        # Continuous: reply 2 minute pehle
+        conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,NULL)",
+                     (jid, "own2", now + 60, 1, "jawab"))
+        conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,NULL)",
+                     (jid, "inc2", now + 180, 0, "aur"))
+        conn.commit(); conn.close()
+        self.assertEqual(aq.live_mode_for(jid, "inc2", db=db)[0],
+                         "continuous")
+        # Continuous typing profile start se kam hai
+        self.assertLess(aq.LIVE_PROFILES["continuous"][1],
+                        aq.LIVE_PROFILES["start"][0])
+
+    def test_dashboard_excluded_snapshot_and_decision(self):
+        # Close Contact draft dashboard snapshot mein nahi, queue mein rehta hai
+        root = Path(self.tmp.name)
+        self.env["WACLI_DB"] = str(self._fake_db(root))
+        kid = json.loads(self.run_cli(
+            "add", "--chat", "🫠", "--incoming", "hi",
+            "--draft", "Ge").stdout)["id"]
+        aid = json.loads(self.run_cli(
+            "add", "--chat", "Ali", "--incoming", "hi",
+            "--draft", "Ge").stdout)["id"]
+        snap = subprocess.run(
+            [sys.executable, str(HERE / "dashboard_snapshot.py")],
+            capture_output=True, text=True, env=self.env)
+        self.assertEqual(snap.returncode, 0, snap.stderr)
+        data = json.loads(snap.stdout)
+        ids = [d["id"] for d in data["drafts"]]
+        self.assertNotIn(kid, ids); self.assertIn(aid, ids)
+        self.assertEqual(data["counts"]["pending"], 1)
+        # Dashboard decision bhi Close Contact par blocked
+        out = self.run_cli("decision", kid, "--revision", "1",
+                           "--decision", "reject", expect=1)
+        self.assertEqual(json.loads(out.stdout)["status"], "failed")
+        # Queue record mehfooz, status pending hi hai
+        rec = [r for r in (json.loads(l) for l in
+               Path(self.env["WACLI_APPROVAL_QUEUE"]).read_text(
+                   encoding="utf-8").splitlines()) if r["id"] == kid][0]
+        self.assertEqual(rec["status"], "pending")
+
+    def test_cli_send_freshness_stale(self):
+        root = Path(self.tmp.name)
+        db = self._fake_db(root)
+        self.env["WACLI_DB"] = str(db)
+        now = int(time.time())
+        conn = sqlite3.connect(db)
+        conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,NULL)",
+                     ("15550000009@s.whatsapp.net", "inc9", now - 300, 0,
+                      "hi"))
+        conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,NULL)",
+                     ("15550000009@s.whatsapp.net", "own9", now - 60, 1,
+                      "khud jawab"))
+        conn.commit(); conn.close()
+        did = json.loads(self.run_cli(
+            "add", "--chat", "Ali", "--incoming", "hi", "--msg-id", "inc9",
+            "--draft", "Ge").stdout)["id"]
+        self.run_cli("approve", did)
+        self.run_cli("send", did, "--dry-run", expect=1)
 
 if __name__ == "__main__":
     unittest.main()

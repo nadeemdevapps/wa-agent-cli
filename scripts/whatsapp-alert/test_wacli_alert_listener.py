@@ -234,6 +234,67 @@ class ListenerTest(unittest.TestCase):
         self.assertEqual(listener.flush_due(self.conn, self.state,
                                             now=NOW), 0)
 
+
+    def test_live_flush_hash_mismatch_no_seen_no_note(self):
+        # Window doosri chat par switch: pehli chat ko seen/note nahi
+        self.write_live(chat=OTHER)
+        self.add(chat=OTHER, chat_name="Ali", text="live hello")
+        listener.scan(self.conn, self.state, now=NOW)
+        self.write_live(chat="15550000099@s.whatsapp.net",
+                        note="doosri chat ki hidayat")
+        seen_calls = []
+        def fake_seen(argv):
+            seen_calls.append(argv)
+            return 0, json.dumps({"receipts": 1}), ""
+        # Pending deadline guzarne par flush: live false, seen nahi gaya
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW + 1,
+            seen_runner=fake_seen), 1)
+        (a,) = self.queue()
+        self.assertFalse(a["live"])
+        self.assertIsNone(a["live_note"])
+        self.assertEqual(seen_calls, [])
+
+    def test_pending_then_live_on_immediate_flush(self):
+        # Pehle message pending (45s), phir live-on: foran flush + seen
+        self.add(chat=OTHER, chat_name="Ali", text="pehle aya")
+        listener.scan(self.conn, self.state, now=NOW)
+        self.assertEqual(listener.flush_due(self.conn, self.state,
+                                            now=NOW + 5), 0)
+        self.write_live(chat=OTHER)
+        seen_calls = []
+        def fake_seen(argv):
+            seen_calls.append(argv)
+            return 0, json.dumps({"receipts": 1}), ""
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW + 6,
+            seen_runner=fake_seen), 1)
+        (a,) = self.queue()
+        self.assertTrue(a["live"]); self.assertEqual(len(seen_calls), 1)
+
+    def test_corrupt_live_file_listener_survives(self):
+        with open(listener.LIVE_FILE, "w") as f:
+            json.dump({"chat_hash": "abc", "expires_at": "kal"}, f)
+        listener._live_cache.update(mtime=None, data=None)
+        self.assertIsNone(listener.load_live_window(NOW))
+        with open(listener.LIVE_FILE, "w") as f:
+            json.dump({"chat_hash": "abc", "started_at": int(NOW),
+                       "expires_at": int(NOW) + 10 * 365 * 86400}, f)
+        listener._live_cache.update(mtime=None, data=None)
+        data = listener.load_live_window(NOW)
+        self.assertLessEqual(data["expires_at"], NOW + 240 * 60 + 5)
+
+    def test_live_seen_failure_flagged(self):
+        self.write_live(chat=OTHER)
+        self.add(chat=OTHER, chat_name="Ali", text="hello")
+        listener.scan(self.conn, self.state, now=NOW)
+        def fail_seen(argv):
+            return 1, "", "boom"
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW, seen_runner=fail_seen), 1)
+        (a,) = self.queue()
+        self.assertTrue(a["seen_failed"])
+
     # --- session band / revoke ---
 
     def write_marker(self, recorded="2026-12-24T13:00:00+00:00"):

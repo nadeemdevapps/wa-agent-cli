@@ -122,7 +122,15 @@ def load_live_window(now=None):
     data = _live_cache["data"]
     if not isinstance(data, dict) or not data.get("chat_hash"):
         return None
-    if float(data.get("expires_at") or 0) <= now:
+    try:
+        expires = float(data.get("expires_at") or 0)
+        started = float(data.get("started_at") or 0)
+    except (TypeError, ValueError):
+        return None  # kharab live file listener na giraye
+    cap = (started + 240 * 60) if started else (now + 240 * 60)
+    data = dict(data)
+    data["expires_at"] = min(expires, cap, now + 240 * 60)
+    if data["expires_at"] <= now:
         return None
     return data
 
@@ -501,6 +509,14 @@ def flush_due(conn, state, now=None, seen_runner=None):
     """Deadline guzre pending batches final check ke baad queue mein daalo."""
     now = time.time() if now is None else now
     pending = state.get("pending", {})
+    # Message pending ho phir live-on ho jaye to deadline foran
+    # recompute: zero-debounce usi waqt mile, purana 45/15s na lage.
+    window = load_live_window(now)
+    if window and window.get("chat_hash") in pending:
+        p = pending[window["chat_hash"]]
+        if not p.get("live"):
+            p["live"] = True
+            p["deadline"] = now
     due = [k for k, p in pending.items() if p["deadline"] <= now]
     if not due:
         return 0
@@ -535,7 +551,11 @@ def flush_due(conn, state, now=None, seen_runner=None):
         seen = bool(chat and ((chat[1] or 0) >= p["last_rowid"]
                               or (p["ts"] and (chat[3] or 0) >= p["ts"]
                                   and (chat[0] or 0) == 0)))
-        live = bool(p.get("live")) and bool(load_live_window(now))
+        window = load_live_window(now)
+        # Hash match lazmi: window switch ho jaye to pehli chat ko
+        # ghalat seen/note nahi jata.
+        live = bool(p.get("live")) and bool(
+            window and window.get("chat_hash") == key)
         seen_receipts = seen_latency_ms = None
         if live and jid:
             # Live window: seen listener khud foran bhejta hai (hook ka
@@ -567,8 +587,8 @@ def flush_due(conn, state, now=None, seen_runner=None):
             "quote_reply": "quote_reply" in reasons,
             "msg_id": p["msg_ids"][-1] if p["msg_ids"] else None,
             "live": live,
-            "live_note": (load_live_window(now) or {}).get("note")
-                         if live else None,
+            "live_note": window.get("note") if live and window else None,
+            "seen_failed": bool(live and seen_receipts is None),
             "seen_receipts": seen_receipts,
             "seen_latency_ms": seen_latency_ms,
             "incoming_ts": p["ts"],

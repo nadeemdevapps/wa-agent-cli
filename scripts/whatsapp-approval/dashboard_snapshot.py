@@ -13,7 +13,9 @@ JSON stdout par print karta hai.
 
 Usool: sirf pending drafts ka content jata hai (terminal drafts sirf
 counts mein), number/JID kabhi nahi, stale drafts pehle expire hote
-hain. Sync state CONNECTED_STATE se aati hai. Jo data maujood nahi
+hain. Dashboard-excluded chat (Close Contact, tiers `dashboard_excluded`)
+snapshot/counts/pending mein kabhi nahi aati — main chat manage karta
+hai, queue record mehfooz rehta hai. Sync state CONNECTED_STATE se aati hai. Jo data maujood nahi
 (voice-note/alert-only pending) wo invent nahi hota.
 
 Env: WACLI_APPROVAL_QUEUE, WACLI_CONNECTED_STATE.
@@ -83,7 +85,10 @@ def build_snapshot(queue: Path = aq.QUEUE) -> dict:
         aq.expire_stale(records)
         if json.dumps(records, sort_keys=True) != before:
             aq.save_queue(queue, records)
-    pending = [r for r in records if r["status"] == "pending"]
+    tiers = aq.load_tiers()
+    pending = [r for r in records if r["status"] == "pending"
+               and not aq.is_dashboard_excluded(
+                   r["chat_name"], r.get("chat_hash") or "", tiers)]
     pending.sort(key=lambda r: r.get("created_at") or 0)
     drafts, pending_items = [], []
     for rec in pending:

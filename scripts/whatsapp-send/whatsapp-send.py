@@ -96,6 +96,12 @@ class Pipeline:
     max_typing: float = 12.0
     chars_per_sec: float = 12.0
     bubble_gap: float = 0.7
+    # Live adaptive: baad walay bubbles ka typing pehle se kam,
+    # paused sirf aakhri bubble ke baad (subprocess latency kam).
+    min_typing_next: float | None = None
+    max_typing_next: float | None = None
+    paused_last_only: bool = False
+    post_send_wait: str = ""  # live: "0" (daemon connection zinda hai)
     reply_to: str = ""
     reply_to_sender: str = ""
     rng: random.Random = field(default_factory=random.Random)
@@ -173,8 +179,11 @@ class Pipeline:
             if not typing.ok and self.strict:
                 return False
             if typing.ok:
-                dur = typing_duration(text, min_secs=self.min_typing,
-                                      max_secs=self.max_typing,
+                mn = self.min_typing if i == 0 or \
+                    self.min_typing_next is None else self.min_typing_next
+                mx = self.max_typing if i == 0 or \
+                    self.max_typing_next is None else self.max_typing_next
+                dur = typing_duration(text, min_secs=mn, max_secs=mx,
                                       chars_per_sec=self.chars_per_sec,
                                       rng=self.rng)
                 self._log(f"typing {dur:.1f}s ({len(text)} chars): {text[:40]!r}")
@@ -182,13 +191,18 @@ class Pipeline:
 
             args = ["send", "text", "--to", self.to, "--message", text,
                     "--no-preview", "--json"]
+            if self.post_send_wait:
+                args += ["--post-send-wait", self.post_send_wait]
             if i == 0 and self.reply_to:
                 args += ["--reply-to", self.reply_to]
                 if self.reply_to_sender:
                     args += ["--reply-to-sender", self.reply_to_sender]
             sent = self._run("send", args)
-            # Send ke baad (ya fail par bhi) typing indicator band karo.
-            self._presence("paused")
+            # Send ke baad typing indicator band karo; live mode mein
+            # sirf aakhri bubble par (fail par hamesha).
+            if not self.paused_last_only or i == len(bubbles) - 1 \
+                    or not sent.ok:
+                self._presence("paused")
             if not sent.ok:
                 self._log(f"send fail bubble {i + 1}/{len(bubbles)} par; "
                           "baaki bubbles nahi bheje")
@@ -224,6 +238,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--chars-per-sec", type=float, default=12.0,
                    help="typing speed (default 12 chars/sec)")
     p.add_argument("--bubble-gap", type=float, default=0.7)
+    p.add_argument("--min-typing-next", type=float, default=None,
+                   help="doosre bubble se typing floor (live adaptive)")
+    p.add_argument("--max-typing-next", type=float, default=None,
+                   help="doosre bubble se typing cap (live adaptive)")
+    p.add_argument("--paused-last-only", action="store_true",
+                   help="paused sirf aakhri bubble ke baad (live mode)")
+    p.add_argument("--post-send-wait", default="",
+                   help="wacli send post-send-wait passthrough (live: 0)")
     p.add_argument("--strict", action="store_true",
                    help="seen/typing fail ho to message mat bhejo")
     p.add_argument("--dry-run", action="store_true",
@@ -257,6 +279,10 @@ def main(argv: list[str] | None = None) -> int:
         seen=not args.no_seen, seen_pause=args.seen_pause,
         min_typing=args.min_typing, max_typing=args.max_typing,
         chars_per_sec=args.chars_per_sec, bubble_gap=args.bubble_gap,
+        min_typing_next=args.min_typing_next,
+        max_typing_next=args.max_typing_next,
+        paused_last_only=args.paused_last_only,
+        post_send_wait=args.post_send_wait,
         reply_to=args.reply_to, reply_to_sender=args.reply_to_sender,
         rng=random.Random(args.seed),
     )

@@ -67,3 +67,14 @@ HEARTBEAT
 config.yaml
 **/media/
 __pycache__/
+
+# WhatsApp agent live state — kabhi commit nahi (naam/note/queue/token)
+live-window.json
+live-sent-log.jsonl
+live-sent-log.jsonl.lock
+tiers.json
+approval-queue.jsonl
+approval-queue.jsonl.lock
+dashboard-token.txt
+alerts/
+logs/

@@ -210,13 +210,36 @@ decision conflict, revision mismatch, edit_approve, stale
 own-reply/newer-incoming, pipeline failure). Koi asal WhatsApp
 message nahi jata.
 
-## Live handling window (2026-12-28)
+## Live handling window (2026-12-28, audit fixes same day)
 
-`live-on --chat X --minutes N [--note "..."]` / `live-status` /
-`live-off` / `live-reply --chat X --draft "..." --msg-id <id>`.
-Window hi owner ki authorisation hai: draft/approval nahi, fast
-pipeline (seen-pause 0, typing 3-4s, strict seen/typing phir bhi).
-Window na ho, expire ho, chat match na kare, ya owner khud us
-incoming ke baad reply kar chuka ho to live-reply kuch nahi bhejta.
-Window file `live-window.json` (0600) mein sirf chat naam + hash +
-expiry + note hai. Listener side ki detail whatsapp-alert README mein.
+`live-on --chat X --minutes N [--note "..."] [--force]` /
+`live-status` / `live-off` /
+`live-reply --chat X --draft "..." --msg-id <id> [--mode auto|start|continuous]`.
+Abhi live mode sirf tiers entry `live_allowed: true` wali chat
+(Close Contact) ke liye hai; doosri chat/group/self/alert_only par `--force`
+lazmi hai (test number par test bhi `--force` se). Window switch par
+warning milti hai, tier output mein echo hota hai. Window hi owner ki
+authorisation hai: draft/approval nahi. `live-reply` fail-closed hai:
+msg-id lazmi, stale (own reply/newer incoming), msg-na-mile ya db-error
+par kuch nahi jata; ek incoming msg-id par dedupe claim
+(`live-sent-log.jsonl`, 0600) double-send rokta hai. Failure par
+`live_failure` alert queue mein jata hai taake main chat ko khabar mile.
+CLI approve/send par bhi dashboard jaisi thread-freshness hai.
+
+Adaptive delay (owner): conversation start par total 15s tak theek,
+continuous conversation mein total 3-6s. System khud pehchanta hai:
+incoming se pehle aakhri reply `LIVE_CONTINUOUS_WINDOW_SECS` (default
+600) ke andar ho to continuous. Typing profile: start 1.6-2.6s
+(baad walay bubbles 1.0-1.6s), continuous 0.7-1.2s (baad walay
+0.4-0.7s), bubble-gap 0.25/0.15s, paused sirf aakhri bubble ke baad,
+send `--post-send-wait 0` (daemon connection zinda hai; default 2s
+per bubble latency thi). Seen hamesha listener foran (1-2s).
+Own Secondary test 2026-12-28: continuous 2 bubbles pipeline 5.1s, start
+1 bubble 4.0s (pehle: 1 bubble 7.2s, 2 bubbles 9.8s verify samet).
+
+Dashboard-excluded chat (tiers `dashboard_excluded: true`, Close Contact)
+dashboard snapshot/counts/pending aur dashboard decision mein kabhi
+nahi aati — Muse khud main chat mein manage karta hai; queue record
+mehfooz rehta hai. Kharab live file crash nahi karti, expiry 240
+minute par clamp hai. Window file `live-window.json` (0600) mein sirf
+chat naam + hash + tier + expiry + note hai.

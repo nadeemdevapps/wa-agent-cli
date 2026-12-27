@@ -52,7 +52,8 @@ for line in data[:last_nl + 1].decode("utf-8", "replace").splitlines() if last_n
                    "incoming_ts": a.get("incoming_ts") or a.get("ts"),
                    "live": a.get("live", False),
                    "live_note": a.get("live_note"),
-                   "seen_receipts": a.get("seen_receipts")})
+                   "seen_receipts": a.get("seen_receipts"),
+                   "seen_failed": a.get("seen_failed", False)})
 if not dry:
     os.makedirs(os.path.dirname(offset_file), exist_ok=True)
     # Queue truncate kar do taake previews plaintext pari na rahein,
