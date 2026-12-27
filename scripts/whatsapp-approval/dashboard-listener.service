@@ -1,0 +1,17 @@
+[Unit]
+Description=WhatsApp dashboard decision listener (127.0.0.1:18742)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=/home/hatch
+WorkingDirectory=/home/hatch/workspace/whatsapp-agent
+ExecStart=/usr/bin/python3 /home/hatch/workspace/whatsapp-agent/dashboard-listener.py
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

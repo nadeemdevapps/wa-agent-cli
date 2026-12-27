@@ -39,18 +39,26 @@ message khud purani baat ka hawala na de.
 
 Owner ke setup mein `~/workspace/whatsapp-agent/tiers.json`
 (example: `tiers.example.json`). Number/JID kabhi nahi — chat sirf
-saved naam/alias ya `chat_hash` (`sha256(jid)[:16]`, listener wala
-hash) se pehchani jati hai. Alias poore lafz ke tor par match hota hai
-(`Sister` alias `Sister 💕` se match, `Ali` `Alina` se nahi).
+exact saved naam ya `chat_hash` (`sha256(jid)[:16]`, listener wala
+hash) se pehchani jati hai. Match **exact** hai: partial/substring
+naam match nahi hota, aur generic rishta-alfaaz (`Bhai`, `Mama`,
+`Ammi`, `Abu`, `Papa`, `Behen`) alias ke tor par kabhi match nahi
+hote — ghalat shakhs ko approval_only/draft mein daalna sab se bara
+risk hai. Saved naam badle to `tiers.json` update karo.
 
 | Tier | Kis ke liye | Rule |
 |---|---|---|
-| `approval_only` | Close Contact, Sister, family | Draft ban sakta hai, har reply par explicit approval lazmi, auto kabhi nahi. Serious/emotional par draft bhi owner ki hidayat ke baghair nahi. TTL 6h. |
-| `draft` | default (baaki sab DM) | Alert + draft, owner approve/edit/reject, approve par send. TTL 12h. |
-| `alert_only` | groups, unknown sender, business/bot | Sirf alert, draft nahi (`add` refuse karta hai; owner kahe to `--force`). |
+| `approval_only` | close contact, sister, family elders, teachers (exact saved naam) | Draft ban sakta hai, har reply par explicit approval lazmi, auto kabhi nahi. Serious/emotional par draft bhi owner ki hidayat ke baghair nahi. TTL 6h. |
+| `draft` | sirf `tiers.json` mein exact naam se listed known contacts (dost, class fellows, kaam) | Alert + draft, owner approve/edit/reject, approve par send. TTL 12h. |
+| `alert_only` | groups, unknown/business sender, owner ke apne numbers (`"self": true`) | Sirf alert, draft nahi (`add` refuse karta hai; owner kahe to `--force`). |
 
-Resolution order: `chat_hash` entry → naam/alias entry → group default
-(`alert_only`) → unknown sender (`alert_only`) → default (`draft`).
+Resolution order: `chat_hash` entry → **group check** → own-number
+(self) hard guard → exact naam entry → unknown sender → default.
+Group check naam match se pehle hai: group mein sender ka naam kisi
+approval_only contact jaisa ho tab bhi `alert_only`. DM mein tier
+chat ke saved naam se banta hai (sender display-name impersonation
+tier nahi badalta). Default bhi `alert_only` hai — naya known contact
+`tiers.json` mein exact naam se add karna parta hai.
 
 ## Queue format — `approval-queue.jsonl`
 
@@ -68,12 +76,15 @@ Ek line = ek draft record (JSONL, file mode 0600, lock + atomic rewrite):
 ```
 
 Status lifecycle: `pending → approved → sending → sent | failed`,
-ya `pending/approved → rejected | expired`. Edit sirf pending/failed
-par hota hai (revision barhta hai, status pending rehta hai, dobara
-approval chahiye). TTL guzar jaye to pending/approved draft `expired`
-ho jata hai — stale draft bhejna risky hai, context badal chuka hota
-hai. Terminal status par incoming preview scrub ho jata hai
-(rejected/expired par draft bhi), taake plaintext pari na rahe.
+ya `pending/approved → rejected | expired | stale`. Edit sirf
+pending/failed par hota hai (revision barhta hai, status pending
+rehta hai, dobara approval chahiye). TTL guzar jaye to
+pending/approved draft `expired` ho jata hai — stale draft bhejna
+risky hai, context badal chuka hota hai. `sending` mein 10 minute se
+zyada atka draft `failed`/uncertain surface hota hai (auto-retry
+kabhi nahi; message gaya bhi ho sakta hai, thread check karo).
+Terminal status par incoming preview scrub ho jata hai
+(rejected/expired/stale par draft bhi), taake plaintext pari na rahe.
 
 **Number/JID kabhi record nahi hota.** Send ke waqt recipient JID
 `wacli.db` ke `chats` se naam (exact) ya `chat_hash` match kar ke sirf
@@ -102,7 +113,48 @@ Env: `WACLI_APPROVAL_QUEUE`, `WACLI_TIERS_FILE`, `WACLI_DB`,
 `WHATSAPP_SEND_PY`. Live copy `~/workspace/whatsapp-agent/` mein hai
 (`approval_queue.py`, `tiers.json`, `approval-queue.jsonl`); fork copy
 `scripts/whatsapp-approval/` mein — dono ek hi code hain, badlo to dono
-sync rakho (alert listener ki tarah).
+sync rakho (alert listener ki tarah). Send pipeline **strict default**
+hai (`whatsapp-send.py --strict`): seen/typing fail ho to message
+nahi jata; `--no-strict` sirf owner khud kahe to.
+
+## Dashboard Space backend (2026-12-27)
+
+Dashboard Space queue ka mirror + decision inbox hai;
+`approval-queue.jsonl` hi single source of truth rehti hai.
+
+- `dashboard_snapshot.py` — stdout par JSON snapshot (pending drafts,
+  counts, sync state `CONNECTED_STATE` se, pending items, pending
+  decisions). Sirf pending drafts ka content; number/JID kabhi nahi.
+  Agent ye snapshot Space ke `sync_snapshot` action mein push karta hai.
+- `dashboard-listener.py` — `127.0.0.1:18742` par sirf
+  `POST /decision` sunta hai:
+  `{token, draft_id, revision, decision: approve|reject|edit_approve,
+  bubbles?}` → `{ok, status, message (Roman Urdu), draft_id}`,
+  status: `sent|rejected|stale|conflict|expired|failed|unauthorized|
+  not_found`. Token `dashboard-token.txt` (0600, live setup mein;
+  kabhi git/log/chat mein nahi) se har request par constant-time
+  compare hota hai. Response pipeline khatam honay ke baad hi jata
+  hai (UI sending state dikhata hai); approve/edit sends ek waqt mein
+  ek hi chalte hain.
+- Decision execution `approval_queue.apply_decision` mein hai:
+  revision match lazmi, decision ek hi dafa consume (repeat =
+  `conflict`, double-send kabhi nahi), send se pehle
+  **thread-freshness check** (owner khud reply kar chuka ho ya naya
+  incoming aa gaya ho to draft `stale`, send nahi), strict
+  seen→typing→send, phir sent bubbles thread mein verify. Pipeline
+  timeout (240s cap) ya verify fail = `failed`/uncertain, retry nahi.
+  Freshness ke liye draft add kartay waqt `--msg-id` (aakhri incoming)
+  ya `--incoming-ts` dena behtar hai; warna draft `created_at` base
+  banta hai.
+- Service: `dashboard-listener.service` +
+  `install-dashboard-listener.sh` (alert listener wala pattern).
+  Restart: `systemctl restart dashboard-listener.service`; log
+  `logs/dashboard-listener.log` (sirf draft id, decision, status,
+  latency — content/number/JID kabhi nahi).
+- Live copies `~/workspace/whatsapp-agent/` mein hain
+  (`dashboard-listener.py`, `dashboard_snapshot.py`, unit, install
+  script); fork copies yahan — badlo to dono sync rakho. Token, live
+  `tiers.json`, queue, contacts kabhi commit nahi hote.
 
 ## Hook prompt template (main chat agent ke liye)
 
@@ -135,8 +187,12 @@ summary:
   naam par helper ruk jata hai — tab `chat_hash` ya `--to` chahiye.
 - Ek draft = ek chat ka ek batched alert; usi chat ka naya message
   aye to naya draft banta hai, purana pending reh sakta hai (TTL tak).
-- `sending` mein atak jaye (process crash) to status manually dekhna
-  parta hai — double-send guard ki qeemat yehi hai.
+  Dashboard approve par freshness check puranay draft ko `stale` kar
+  deta hai; chat CLI approve par ye check nahi hai (owner live hota
+  hai).
+- `sending` mein atak jaye (process crash) to 10 minute baad
+  `failed`/uncertain ho jata hai — thread dekh kar faisla owner ka,
+  auto-retry kabhi nahi.
 
 ## Test
 
@@ -144,7 +200,12 @@ summary:
 cd scripts/whatsapp-approval && python3 -m unittest test_approval_queue -v
 ```
 
-Simulated queue/tiers + fake recipient + pipeline dry-run (8 tests:
-tier resolution, alert_only refusal, add/edit/approve/dry-run,
-bina-approve send refusal, reject scrub, expiry, list, permissions,
-recipient resolve duplicate/hash). Koi asal WhatsApp message nahi jata.
+Simulated queue/tiers + fake recipient/db + fake pipeline (23 tests:
+exact-naam tier resolution, group sender-name, unknown/business,
+self/Own Secondary guard, generic alias, alert_only refusal,
+add/edit/approve/dry-run, bina-approve send refusal, reject scrub,
+expiry, stuck-sending recovery, list, permissions, recipient resolve
+duplicate/hash, dashboard decision approve/strict/verify, repeat
+decision conflict, revision mismatch, edit_approve, stale
+own-reply/newer-incoming, pipeline failure). Koi asal WhatsApp
+message nahi jata.

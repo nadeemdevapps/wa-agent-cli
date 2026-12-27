@@ -9,20 +9,41 @@ Flow (simple pehle):
        approval_only : draft banta hai lekin har reply par owner ki
                        explicit approval lazmi; serious/emotional par
                        draft bhi owner ki hidayat ke baghair nahi.
-       draft         : default; draft banta hai, owner approve/edit/reject.
-       alert_only    : sirf alert, draft nahi (groups, unknown sender).
+       draft         : sirf tiers.json mein exact saved naam se listed
+                       known contacts; draft banta hai, owner
+                       approve/edit/reject karta hai.
+       alert_only    : sirf alert, draft nahi (groups, unknown/business
+                       sender, owner ke apne numbers). Yehi default hai.
   3. Draft is queue file (JSONL) mein pending record banta hai. owner
-     main chat mein approve/edit/reject karta hai; approve par typing
-     pipeline (`whatsapp-send.py`: seen -> typing -> send -> paused) se
-     bheja jata hai. Bina approval kuch NAHI jata — auto-reply nahi hai.
+     main chat ya dashboard Space mein approve/edit/reject karta hai;
+     approve par STRICT typing pipeline (`whatsapp-send.py --strict`:
+     seen -> typing -> send -> paused; seen/typing fail = send nahi)
+     se bheja jata hai. Bina approval kuch NAHI jata — auto-reply nahi.
+
+Tier resolution (2026-12-27 dashboard hardening):
+  chat_hash entry -> group check -> own-number (self) hard guard ->
+  exact saved-naam entry -> unknown sender -> default (alert_only).
+  Naam match EXACT hai (case/space normalize kar ke); generic alfaaz
+  (Bhai/Mama/Ammi/Abu/Papa/Behen) alias ke tor par kabhi match nahi
+  hote — ghalat shakhs ko approval_only/draft mein daalna sab se bara
+  risk hai. Group message par sender ka naam kabhi tier nahi badalta.
+
+Dashboard decision (`apply_decision`, listener isay call karta hai):
+  revision match lazmi, decision ek hi dafa consume hota hai
+  (id+revision; repeat = conflict, double-send kabhi nahi), send se
+  pehle thread-freshness check (owner khud reply kar chuka ho ya naya
+  incoming aa gaya ho to draft stale, send nahi), strict pipeline,
+  phir thread mein sent bubbles verify. Timeout/verify-fail =
+  failed/uncertain, auto-retry kabhi nahi. `sending` mein atka draft
+  10 minute baad failed/uncertain surface hota hai.
 
 Privacy: queue/tiers mein phone number ya JID kabhi record nahi hota.
 Chat sirf naam aur (agar diya jaye) hash se pehchani jati hai — hash
 listener wala hi hai: sha256(jid)[:16]. Send ke waqt recipient JID
 wacli.db se naam/hash match kar ke sirf memory mein resolve hota hai,
 queue/log/output mein nahi likha jata (pipeline output se bhi redact).
-Terminal status (sent/rejected/expired/failed nahi) par incoming preview
-scrub ho jata hai taake plaintext pari na rahe.
+Terminal status par incoming preview scrub ho jata hai taake plaintext
+pari na rahe.
 
 Examples:
   approval_queue.py tier --chat "Close Contact"
@@ -39,12 +60,12 @@ Env: WACLI_APPROVAL_QUEUE, WACLI_TIERS_FILE, WACLI_DB, WHATSAPP_SEND_PY.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import fcntl
 import hashlib
 import json
 import os
-import re
 import secrets
 import sqlite3
 import string
@@ -71,10 +92,24 @@ DB = Path(os.environ.get(
 
 TIERS = ("approval_only", "draft", "alert_only")
 STATUSES = ("pending", "approved", "sending", "sent", "rejected",
-            "expired", "failed")
+            "expired", "failed", "stale")
 # Draft purana ho jaye to context badal chuka hota hai — stale draft
 # bhejna risky hai, is liye expiry par draft khud expire ho jata hai.
 DEFAULT_TTL_HOURS = {"approval_only": 6.0, "draft": 12.0, "alert_only": 0.0}
+# Generic rishta-alfaaz alias ke tor par kabhi match nahi hote; exact
+# saved naam (masalan "Dilawar Bhai") phir bhi match hota hai kyunke
+# poora naam generic nahi hai.
+GENERIC_ALIASES = {"bhai", "mama", "ammi", "abu", "papa", "behen"}
+# owner ke apne numbers: hard guard, tiers.json mein entry ho ya na ho
+# draft kabhi nahi banta. Baaki own numbers tiers.json mein
+# {"tier": "alert_only", "self": true} entry se add hote hain.
+SELF_NAMES = {"prime", "prime 🪼"}
+STUCK_SENDING_SECS = 600       # sending is se purana = failed/uncertain
+SEND_TIMEOUT_SECS = 240        # poora pipeline cap; timeout = uncertain
+VERIFY_TIMEOUT_SECS = 30       # sent bubbles thread mein confirm karna
+MAX_BUBBLES = 10
+MAX_BUBBLE_CHARS = 4000
+DECISIONS = ("approve", "reject", "edit_approve")
 
 
 def now_ts() -> int:
@@ -87,7 +122,8 @@ def load_tiers(path: Path | None = None) -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
-    data.setdefault("default_tier", "draft")
+    # Fail-safe defaults: config missing/kharab ho to draft NAHI banta.
+    data.setdefault("default_tier", "alert_only")
     data.setdefault("group_default_tier", "alert_only")
     data.setdefault("unknown_sender_tier", "alert_only")
     data.setdefault("contacts", [])
@@ -98,38 +134,47 @@ def _norm(s: str) -> str:
     return " ".join((s or "").casefold().split())
 
 
-def _alias_matches(alias: str, name: str) -> bool:
-    """Exact match, ya alias poore alfaaz ke tor par naam mein ho
-    (masalan 'Sister' alias 'Sister 💕' se match kare, 'Ali' 'Alina' se nahi)."""
-    a, n = _norm(alias), _norm(name)
-    if not a or not n:
-        return False
-    if a == n:
-        return True
-    return re.search(r"(?<!\w)" + re.escape(a) + r"(?!\w)", n) is not None
+def _exact_match(candidate: str, name: str) -> bool:
+    """Sirf exact saved-naam match (normalize kar ke). Substring ya
+    whole-word partial match nahi — 'Sister' alias 'Sister 💕' se match
+    nahi karega; saved naam badle to tiers.json update karo."""
+    c, n = _norm(candidate), _norm(name)
+    return bool(c) and c == n and c not in GENERIC_ALIASES
 
 
 def resolve_tier(tiers: dict, chat_name: str, sender: str = "",
                  is_group: bool = False, chat_hash: str = "") -> dict:
-    """Chat ka tier + wajah. Order: hash entry > naam entry > group
-    default > unknown sender > default."""
+    """Chat ka tier + wajah. Order: hash entry > group default > self
+    hard guard > exact naam entry > unknown sender > default.
+
+    Group check naam match se PEHLE hai: group mein sender ka naam
+    Close Contact/Sister jaisa ho tab bhi alert_only. DM mein tier chat ke
+    saved naam se banta hai; sender sirf tab dekha jata hai jab chat
+    naam unknown ho (display-name impersonation se bachne ke liye)."""
     for c in tiers.get("contacts", []):
         if chat_hash and c.get("chat_hash") and c["chat_hash"] == chat_hash:
             return {"tier": c["tier"], "matched": c.get("name", chat_name),
                     "reason": "chat_hash"}
-    for c in tiers.get("contacts", []):
-        aliases = [c.get("name", "")] + list(c.get("aliases", []))
-        for target in (chat_name, sender):
-            if target and any(_alias_matches(a, target) for a in aliases):
-                return {"tier": c["tier"], "matched": c.get("name", target),
-                        "reason": "name"}
     if is_group:
         return {"tier": tiers["group_default_tier"], "matched": None,
                 "reason": "group_default"}
-    if _norm(sender) in ("", "unknown") and _norm(chat_name) in ("", "unknown"):
+    chat_known = _norm(chat_name) not in ("", "unknown")
+    target = chat_name if chat_known else sender
+    if _norm(target) in SELF_NAMES:
+        return {"tier": "alert_only", "matched": target, "reason": "self"}
+    for c in tiers.get("contacts", []):
+        names = [c.get("name", "")] + list(c.get("aliases", []))
+        if target and any(_exact_match(a, target) for a in names):
+            if c.get("self"):
+                return {"tier": "alert_only",
+                        "matched": c.get("name", target), "reason": "self"}
+            return {"tier": c["tier"], "matched": c.get("name", target),
+                    "reason": "name"}
+    if _norm(target) in ("", "unknown"):
         return {"tier": tiers["unknown_sender_tier"], "matched": None,
                 "reason": "unknown_sender"}
-    return {"tier": tiers["default_tier"], "matched": None, "reason": "default"}
+    return {"tier": tiers["default_tier"], "matched": None,
+            "reason": "default"}
 
 
 # ---------------------------------------------------------------- queue I/O
@@ -183,16 +228,35 @@ def _event(rec: dict, event: str, detail: str = "") -> None:
 
 def _scrub_terminal(rec: dict) -> None:
     """Terminal status par incoming preview hata do; sent draft audit ke
-    liye rehta hai, rejected/expired draft bhi scrub."""
+    liye rehta hai, rejected/expired/stale draft bhi scrub."""
     inc = rec.get("incoming") or {}
     inc["previews"] = []
     inc["quoted"] = None
-    if rec["status"] in ("rejected", "expired"):
+    if rec["status"] in ("rejected", "expired", "stale"):
         rec["draft_bubbles"] = []
+
+
+def recover_stuck_sending(records: list[dict],
+                          now: int | None = None) -> int:
+    """`sending` mein atka draft (process crash) failed/uncertain
+    surface karo — auto-retry kabhi nahi, message gaya bhi ho sakta
+    hai. owner thread dekh kar faisla kare."""
+    now = now_ts() if now is None else now
+    n = 0
+    for rec in records:
+        if rec["status"] == "sending" and \
+                now - int(rec.get("updated_at") or 0) > STUCK_SENDING_SECS:
+            rec["status"] = "failed"
+            _event(rec, "send_uncertain",
+                   "sending mein atka draft; bhejna confirm nahi, "
+                   "thread check karein, auto-retry nahi hua")
+            n += 1
+    return n
 
 
 def expire_stale(records: list[dict], now: int | None = None) -> int:
     now = now_ts() if now is None else now
+    recover_stuck_sending(records, now)
     n = 0
     for rec in records:
         if rec["status"] in ("pending", "approved") \
@@ -280,20 +344,263 @@ def redact(text: str, recipient: str) -> str:
 
 
 def run_pipeline(rec: dict, recipient: str, dry_run: bool,
-                 runner=None) -> tuple[bool, str]:
+                 runner=None, strict: bool = True,
+                 timeout: int = SEND_TIMEOUT_SECS) -> tuple[bool, str]:
+    """Typing pipeline chalao. Strict default hai: seen/typing fail ho
+    to message nahi jata (instant-send fingerprint se bachna hai).
+    Timeout par uncertain — retry kabhi nahi."""
     script = find_send_script()
     argv = [sys.executable, str(script), "--to", recipient, "--json"]
+    if strict:
+        argv.append("--strict")
     for bubble in rec["draft_bubbles"]:
         argv += ["--message", bubble]
     if dry_run:
         argv.append("--dry-run")
-    if runner is not None:
-        rc, out, err = runner(argv)
-    else:
-        proc = subprocess.run(argv, capture_output=True, text=True)
-        rc, out, err = proc.returncode, proc.stdout, proc.stderr
+    try:
+        if runner is not None:
+            rc, out, err = runner(argv)
+        else:
+            proc = subprocess.run(argv, capture_output=True, text=True,
+                                  timeout=timeout)
+            rc, out, err = proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return False, ("pipeline timeout — bhejna uncertain hai, "
+                       "thread check karein, dobara mat bhejein")
     detail = redact((err or out or "").strip(), recipient)
     return rc == 0, detail[-500:]
+
+
+def check_thread_freshness(rec: dict, recipient_jid: str,
+                           db: Path | None = None) -> tuple[bool, str]:
+    """Draft ab bhi relevant hai? owner khud reply kar chuka ho
+    (own_reply) ya draft ke incoming ke baad naya message aa gaya ho
+    (newer_incoming) to stale — send nahi hota.
+
+    Base waqt: incoming msg_id ka ts (sab se exact; agent aakhri
+    incoming ka msg_id de), warna incoming.ts, warna draft created_at
+    (+5s grace). JID sirf memory mein hai, kahin log nahi hota.
+    Return: (fresh, reason); reason db_error ho to caller failed
+    return kare, stale nahi."""
+    db = db or DB
+    inc = rec.get("incoming") or {}
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try:
+            base_ts = None
+            exclude_id = ""
+            if inc.get("msg_id"):
+                row = conn.execute(
+                    "SELECT ts FROM messages WHERE chat_jid=? AND msg_id=?",
+                    (recipient_jid, inc["msg_id"])).fetchone()
+                if row:
+                    base_ts, exclude_id = int(row[0]), inc["msg_id"]
+            if base_ts is None and inc.get("ts"):
+                base_ts = int(inc["ts"])
+            if base_ts is None:
+                base_ts = int(rec.get("created_at") or 0) + 5
+            row = conn.execute(
+                "SELECT from_me FROM messages WHERE chat_jid=? AND ts>?"
+                " AND reaction_to_id IS NULL AND msg_id!=?"
+                " ORDER BY ts ASC LIMIT 1",
+                (recipient_jid, base_ts, exclude_id)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False, "db_error"
+    if row is None:
+        return True, "fresh"
+    return False, "own_reply" if row[0] else "newer_incoming"
+
+
+def verify_sent(recipient_jid: str, bubbles: list[str], since_ts: int,
+                db: Path | None = None,
+                timeout: int = VERIFY_TIMEOUT_SECS) -> bool:
+    """Sent bubbles thread (wacli.db) mein nazar ayein to hi sent
+    confirm karo. Sync lag ho sakta hai, is liye thoda poll karo."""
+    db = db or DB
+    want = collections.Counter(bubbles)
+    deadline = time.time() + timeout
+    while True:
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            try:
+                rows = conn.execute(
+                    "SELECT text FROM messages WHERE chat_jid=?"
+                    " AND from_me=1 AND ts>=? AND text IS NOT NULL",
+                    (recipient_jid, since_ts - 5)).fetchall()
+            finally:
+                conn.close()
+            got = collections.Counter(r[0] for r in rows)
+            if all(got[b] >= n for b, n in want.items()):
+                return True
+        except sqlite3.Error:
+            pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(2)
+
+
+def validate_bubbles(bubbles) -> list[str] | None:
+    """Edit payload ke bubbles validate karo; ghalat hon to None."""
+    if not isinstance(bubbles, list) or not (1 <= len(bubbles) <= MAX_BUBBLES):
+        return None
+    out = []
+    for b in bubbles:
+        if not isinstance(b, str) or not b.strip() \
+                or len(b) > MAX_BUBBLE_CHARS:
+            return None
+        out.append(b)
+    return out
+
+
+# ------------------------------------------------------- dashboard decision
+
+_MSG = {
+    "sent": "Message bhej diya gaya hai.",
+    "rejected": "Draft reject kar diya, kuch nahi bheja gaya.",
+    "stale_own": "Aap khud is chat mein reply kar chuke hain, "
+                 "is liye purana draft nahi bheja gaya.",
+    "stale_new": "Is chat mein naya message aa gaya hai, "
+                 "is liye purana draft nahi bheja gaya.",
+    "conflict": "Draft ki halat badal chuki hai, dashboard refresh "
+                "kar ke dobara dekhein. Kuch nahi bheja gaya.",
+    "already_done": "Ye decision pehle hi ho chuka hai, dobara nahi "
+                    "bheja gaya.",
+    "expired": "Draft expire ho chuka hai, kuch nahi bheja gaya.",
+    "not_found": "Draft nahi mila, dashboard refresh karein.",
+    "failed_send": "Message bhejna fail ho gaya. Thread check kar "
+                   "lein, dobara bhejne se pehle confirm kar lein.",
+    "failed_resolve": "Chat resolve nahi hui, kuch nahi bheja gaya. "
+                      "Draft pending hi hai.",
+    "failed_bubbles": "Edited message khaali ya bohat lamba hai, "
+                      "kuch nahi bheja gaya.",
+    "failed_decision": "Decision samajh nahi aya, kuch nahi bheja gaya.",
+}
+
+
+def _decision_result(status: str, draft_id: str, msg_key: str) -> dict:
+    return {"ok": status in ("sent", "rejected"), "status": status,
+            "message": _MSG[msg_key], "draft_id": draft_id}
+
+
+def apply_decision(draft_id: str, revision, decision: str,
+                   bubbles=None, *, queue: Path = QUEUE,
+                   db: Path | None = None, runner=None,
+                   send_timeout: int = SEND_TIMEOUT_SECS,
+                   verify_timeout: int = VERIFY_TIMEOUT_SECS) -> dict:
+    """Dashboard decision execute karo — ek hi dafa, revision guard ke
+    saath. Return contract: {ok, status, message (Roman Urdu),
+    draft_id}; status: sent/rejected/stale/conflict/expired/failed/
+    not_found. (unauthorized listener token check par deta hai.)"""
+    db = db or DB
+    if decision not in DECISIONS:
+        return _decision_result("failed", draft_id, "failed_decision")
+    with queue_lock(queue):
+        records = load_queue(queue)
+        dirty = expire_stale(records) > 0
+        rec = next((r for r in records if r["id"] == draft_id), None)
+        if rec is None:
+            if dirty:
+                save_queue(queue, records)
+            return _decision_result("not_found", draft_id, "not_found")
+        if rec["status"] == "expired":
+            if dirty:
+                save_queue(queue, records)
+            return _decision_result("expired", draft_id, "expired")
+        if rec["status"] != "pending":
+            if dirty:
+                save_queue(queue, records)
+            done = (rec.get("decision") or {}).get("revision") == revision
+            return _decision_result(
+                "conflict", draft_id,
+                "already_done" if done else "conflict")
+        if rec.get("revision", 1) != revision:
+            if dirty:
+                save_queue(queue, records)
+            return _decision_result("conflict", draft_id, "conflict")
+        if decision == "reject":
+            rec["status"] = "rejected"
+            rec["decision"] = {"revision": revision, "decision": decision,
+                               "ts": now_ts()}
+            _event(rec, "rejected", "dashboard")
+            _scrub_terminal(rec)
+            save_queue(queue, records)
+            return _decision_result("rejected", draft_id, "rejected")
+        if decision == "edit_approve":
+            clean = validate_bubbles(bubbles)
+            if clean is None:
+                if dirty:
+                    save_queue(queue, records)
+                return _decision_result("failed", draft_id,
+                                        "failed_bubbles")
+        else:
+            clean = validate_bubbles(rec.get("draft_bubbles") or [])
+            if clean is None:
+                if dirty:
+                    save_queue(queue, records)
+                return _decision_result("failed", draft_id,
+                                        "failed_bubbles")
+        # Freshness + recipient resolve lock ke andar (race-free);
+        # pipeline lock ke bahar chalega.
+        try:
+            recipient = resolve_recipient(
+                rec["chat_name"], rec.get("chat_hash") or "", db=db)
+        except SystemExit:
+            if dirty:
+                save_queue(queue, records)
+            return _decision_result("failed", draft_id, "failed_resolve")
+        fresh, reason = check_thread_freshness(rec, recipient, db=db)
+        if not fresh and reason == "db_error":
+            if dirty:
+                save_queue(queue, records)
+            return _decision_result("failed", draft_id, "failed_resolve")
+        if not fresh:
+            rec["status"] = "stale"
+            rec["decision"] = {"revision": revision, "decision": decision,
+                               "ts": now_ts()}
+            _event(rec, "stale", reason)
+            _scrub_terminal(rec)
+            save_queue(queue, records)
+            return _decision_result(
+                "stale", draft_id,
+                "stale_own" if reason == "own_reply" else "stale_new")
+        # Decision consume + sending mark pipeline se pehle:
+        # repeat decision ab conflict dega, double-send nahi hoga.
+        if decision == "edit_approve":
+            rec["draft_bubbles"] = clean
+            rec["revision"] = rec.get("revision", 1) + 1
+            _event(rec, "edited", f"revision={rec['revision']} dashboard")
+        rec["status"] = "sending"
+        rec["decision"] = {"revision": revision, "decision": decision,
+                           "ts": now_ts()}
+        _event(rec, "send_started", "dashboard strict")
+        save_queue(queue, records)
+        snapshot = json.loads(json.dumps(rec))
+        send_start = now_ts()
+    ok, detail = run_pipeline(snapshot, recipient, dry_run=False,
+                              runner=runner, strict=True,
+                              timeout=send_timeout)
+    verified = ok and verify_sent(recipient, snapshot["draft_bubbles"],
+                                  send_start, db=db,
+                                  timeout=verify_timeout)
+    with queue_lock(queue):
+        records = load_queue(queue)
+        rec = next((r for r in records if r["id"] == draft_id), None)
+        if rec is not None and rec["status"] == "sending":
+            if verified:
+                rec["status"] = "sent"
+                _event(rec, "sent", "dashboard verified")
+                _scrub_terminal(rec)
+            else:
+                rec["status"] = "failed"
+                _event(rec, "send_uncertain" if ok else "send_failed",
+                       detail if not ok else
+                       "pipeline ok lekin thread mein confirm nahi hua")
+            save_queue(queue, records)
+    if verified:
+        return _decision_result("sent", draft_id, "sent")
+    return _decision_result("failed", draft_id, "failed_send")
 
 
 # ---------------------------------------------------------------- commands
@@ -317,9 +624,11 @@ def cmd_add(args) -> int:
         raise SystemExit(
             f"'{args.chat}' alert_only hai ({res['reason']}) — draft nahi "
             "banta, sirf alert. owner kahe to --force ya tiers.json badlo.")
-    bubbles = [b for b in args.draft if b.strip()]
+    bubbles = validate_bubbles([b for b in args.draft if b.strip()])
     if not bubbles:
-        raise SystemExit("kam az kam ek --draft bubble chahiye")
+        raise SystemExit("kam az kam ek --draft bubble chahiye "
+                         f"(max {MAX_BUBBLES}, har ek max "
+                         f"{MAX_BUBBLE_CHARS} chars)")
     ttl = args.ttl_hours if args.ttl_hours is not None \
         else DEFAULT_TTL_HOURS[tier]
     with queue_lock(QUEUE):
@@ -340,8 +649,10 @@ def cmd_add(args) -> int:
                 "count": args.count,
                 "time_pkt": args.time_pkt or None,
                 "msg_id": args.msg_id or None,
+                "ts": args.incoming_ts or None,
             },
             "draft_bubbles": bubbles,
+            "note": args.note or None,
             "revision": 1,
             "created_at": now_ts(),
             "updated_at": now_ts(),
@@ -363,14 +674,18 @@ def _summary(rec: dict) -> dict:
             "incoming": (rec.get("incoming") or {}).get("previews", []),
             "quoted": (rec.get("incoming") or {}).get("quoted"),
             "draft_bubbles": rec.get("draft_bubbles", []),
+            "note": rec.get("note"),
             "revision": rec.get("revision", 1),
+            "created_at": rec.get("created_at"),
             "expires_at": rec.get("expires_at")}
 
 
 def cmd_list(args) -> int:
     with queue_lock(QUEUE):
         records = load_queue(QUEUE)
-        if expire_stale(records):
+        before = json.dumps(records, sort_keys=True)
+        expire_stale(records)
+        if json.dumps(records, sort_keys=True) != before:
             save_queue(QUEUE, records)
     shown = [r for r in records
              if args.status == "all" or r["status"] == args.status]
@@ -392,15 +707,15 @@ def cmd_list(args) -> int:
 def cmd_show(args) -> int:
     with queue_lock(QUEUE):
         records = load_queue(QUEUE)
-        if expire_stale(records):
-            save_queue(QUEUE, records)
+        expire_stale(records)
+        save_queue(QUEUE, records)
     print(json.dumps(_summary(find(records, args.id)), ensure_ascii=False,
                      indent=2))
     return 0
 
 
 def cmd_edit(args) -> int:
-    bubbles = [b for b in args.draft if b.strip()]
+    bubbles = validate_bubbles([b for b in args.draft if b.strip()])
     if not bubbles:
         raise SystemExit("kam az kam ek --draft bubble chahiye")
     with queue_lock(QUEUE):
@@ -414,6 +729,7 @@ def cmd_edit(args) -> int:
         rec["draft_bubbles"] = bubbles
         rec["revision"] = rec.get("revision", 1) + 1
         rec["status"] = "pending"
+        rec.pop("decision", None)
         _event(rec, "edited", f"revision={rec['revision']}")
         save_queue(QUEUE, records)
     print(json.dumps({"id": args.id, "status": "pending",
@@ -449,11 +765,12 @@ def cmd_approve(args) -> int:
         save_queue(QUEUE, records)
     print(json.dumps({"id": args.id, "status": "approved"}, ensure_ascii=False))
     if args.send:
-        return _send(args.id, args.to, args.dry_run)
+        return _send(args.id, args.to, args.dry_run,
+                     strict=not args.no_strict)
     return 0
 
 
-def _send(rid: str, to: str, dry_run: bool) -> int:
+def _send(rid: str, to: str, dry_run: bool, strict: bool = True) -> int:
     with queue_lock(QUEUE):
         records = load_queue(QUEUE)
         expire_stale(records)
@@ -466,12 +783,12 @@ def _send(rid: str, to: str, dry_run: bool) -> int:
         # Dry-run asal status nahi badalta.
         if not dry_run:
             rec["status"] = "sending"
-            _event(rec, "send_started")
+            _event(rec, "send_started", "strict" if strict else "no-strict")
             save_queue(QUEUE, records)
         snapshot = json.loads(json.dumps(rec))
     recipient = to or resolve_recipient(
         snapshot["chat_name"], snapshot.get("chat_hash") or "")
-    ok, detail = run_pipeline(snapshot, recipient, dry_run)
+    ok, detail = run_pipeline(snapshot, recipient, dry_run, strict=strict)
     if dry_run:
         print(json.dumps({"id": rid, "status": "approved", "dry_run": True,
                           "ok": ok, "pipeline": detail}, ensure_ascii=False))
@@ -491,14 +808,24 @@ def _send(rid: str, to: str, dry_run: bool) -> int:
 
 
 def cmd_send(args) -> int:
-    return _send(args.id, args.to, args.dry_run)
+    return _send(args.id, args.to, args.dry_run, strict=not args.no_strict)
+
+
+def cmd_decision(args) -> int:
+    """Dashboard decision ka CLI roop (listener yehi function call
+    karta hai; token check listener par hota hai)."""
+    res = apply_decision(args.id, args.revision, args.decision,
+                         bubbles=args.draft or None)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res["ok"] else 1
 
 
 def cmd_expire(args) -> int:
     with queue_lock(QUEUE):
         records = load_queue(QUEUE)
+        before = json.dumps(records, sort_keys=True)
         n = expire_stale(records)
-        if n:
+        if json.dumps(records, sort_keys=True) != before:
             save_queue(QUEUE, records)
     print(json.dumps({"expired": n}, ensure_ascii=False))
     return 0
@@ -507,7 +834,7 @@ def cmd_expire(args) -> int:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         description="WhatsApp approval queue: draft -> approve/edit/reject -> "
-                    "typing pipeline se send (bina approval kuch nahi jata)")
+                    "strict typing pipeline se send (bina approval kuch nahi jata)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     t = sub.add_parser("tier", help="chat ka tier dekho")
@@ -529,7 +856,11 @@ def main(argv=None) -> int:
     a.add_argument("--quoted", default="")
     a.add_argument("--count", type=int, default=1)
     a.add_argument("--time-pkt", default="")
-    a.add_argument("--msg-id", default="")
+    a.add_argument("--msg-id", default="",
+                   help="aakhri incoming message id (freshness check ke liye)")
+    a.add_argument("--incoming-ts", type=int, default=0,
+                   help="aakhri incoming ka epoch ts (freshness check)")
+    a.add_argument("--note", default="", help="dashboard note (optional)")
     a.add_argument("--draft", action="append", required=True,
                    help="draft bubble; multiple bubbles ke liye repeat karo")
     a.add_argument("--tier", default="", choices=("",) + TIERS)
@@ -564,6 +895,9 @@ def main(argv=None) -> int:
                     help="approve ke foran baad typing pipeline se bhejo")
     ap.add_argument("--dry-run", action="store_true",
                     help="--send ke saath: pipeline dry-run, kuch nahi jata")
+    ap.add_argument("--no-strict", action="store_true",
+                    help="seen/typing fail par bhi bhejo (default strict hai; "
+                         "sirf owner khud kahe to)")
     ap.add_argument("--to", default="",
                     help="recipient phone/JID sirf is send ke liye "
                          "(queue mein record nahi hota)")
@@ -572,10 +906,20 @@ def main(argv=None) -> int:
     s = sub.add_parser("send", help="approved draft typing pipeline se bhejo")
     s.add_argument("id")
     s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--no-strict", action="store_true",
+                   help="seen/typing fail par bhi bhejo (default strict hai)")
     s.add_argument("--to", default="",
                    help="recipient phone/JID sirf is send ke liye "
                         "(queue mein record nahi hota)")
     s.set_defaults(fn=cmd_send)
+
+    d = sub.add_parser("decision", help="dashboard decision execute karo")
+    d.add_argument("id")
+    d.add_argument("--revision", type=int, required=True)
+    d.add_argument("--decision", required=True, choices=DECISIONS)
+    d.add_argument("--draft", action="append", default=[],
+                   help="edit_approve ke naye bubbles; repeat karo")
+    d.set_defaults(fn=cmd_decision)
 
     ex = sub.add_parser("expire", help="stale pending/approved drafts expire karo")
     ex.set_defaults(fn=cmd_expire)

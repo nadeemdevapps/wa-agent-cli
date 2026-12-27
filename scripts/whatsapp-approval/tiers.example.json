@@ -1,1 +1,19 @@
-{"_comment":"Copy to whatsapp-agent/tiers.json and edit names. Never put a phone number or JID here — chats are matched by saved name/alias or chat_hash (sha256(jid)[:16]) only.","contacts":[{"aliases":["Close Contact"],"name":"Close Contact","note":"Replace with the real saved chat name.","tier":"approval_only"},{"aliases":["Mama","Papa"],"name":"Family","note":"Generic whole-word fallback aliases; add real saved names.","tier":"approval_only"}],"default_tier":"draft","group_default_tier":"alert_only","tier_rules":{"alert_only":"Alert only, no draft (groups, unknown senders, business/bot).","approval_only":"Draft may be prepared, but every reply needs explicit approval; serious/emotional messages get no draft without the owner's direction. Draft TTL 6h.","draft":"Default. Alert plus draft; owner approves/edits/rejects in the main chat. Sends only on approve, via the typing pipeline. Draft TTL 12h."},"unknown_sender_tier":"alert_only","version":1}
+{
+ "_comment": "Copy to whatsapp-agent/tiers.json and edit names. Never put a phone number or JID here. Matching is EXACT saved name only; generic words (Bhai/Mama/Ammi/Abu/Papa/Behen) never match as aliases. Group check runs before any sender-name match. Unknown/business senders are alert_only, and the default is alert_only too — draft tier only for contacts listed here by exact saved name.",
+ "version": 2,
+ "default_tier": "alert_only",
+ "group_default_tier": "alert_only",
+ "unknown_sender_tier": "alert_only",
+ "tier_rules": {
+  "alert_only": "Alert only, no draft (groups, unknown/business senders, owner's own numbers).",
+  "approval_only": "Draft may be prepared, but every reply needs explicit approval; serious/emotional messages get no draft without the owner's direction. Draft TTL 6h.",
+  "draft": "Listed known contacts only. Alert plus draft; owner approves/edits/rejects in chat or dashboard. Sends only on approve, via the strict typing pipeline. Draft TTL 12h."
+ },
+ "contacts": [
+  {"name": "Close Contact", "aliases": [], "tier": "approval_only", "note": "Replace with the real exact saved chat name."},
+  {"name": "Family Member Exact Saved Name", "aliases": [], "tier": "approval_only"},
+  {"name": "Teacher Exact Saved Name", "aliases": [], "tier": "approval_only"},
+  {"name": "Known Friend Exact Saved Name", "aliases": [], "tier": "draft"},
+  {"name": "Own Secondary Number", "aliases": [], "tier": "alert_only", "self": true, "note": "Owner's own number: never draft."}
+ ]
+}

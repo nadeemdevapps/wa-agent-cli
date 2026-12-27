@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Approval queue tests — simulated queue/tiers, fake recipient, dry-run
-pipeline. Koi asal WhatsApp call/message nahi jata."""
+"""Approval queue tests — simulated queue/tiers, fake recipient/db,
+dry-run/fake pipeline. Koi asal WhatsApp call/message nahi jata."""
 import json
 import os
 import sqlite3
@@ -15,17 +15,24 @@ HERE = Path(__file__).resolve().parent
 HELPER = HERE / "approval_queue.py"
 FAKE_TO = "10000000000"  # fake number, sirf dry-run redaction check ke liye
 
+# 2026-12-27 policy: exact saved naam, default alert_only, self guard.
 TIERS = {
-    "default_tier": "draft",
+    "default_tier": "alert_only",
     "group_default_tier": "alert_only",
     "unknown_sender_tier": "alert_only",
     "tier_rules": {},
     "contacts": [
-        {"name": "Close Contact", "aliases": ["🫠", "Close Contact"],
-         "tier": "approval_only"},
-        {"name": "Sister", "aliases": ["Sister"], "tier": "approval_only"},
-        {"name": "Family", "aliases": ["Mama", "Bhai"],
-         "tier": "approval_only"},
+        {"name": "Close Contact", "aliases": ["🫠"], "tier": "approval_only"},
+        {"name": "Sister", "tier": "approval_only"},
+        {"name": "Abu Je", "tier": "approval_only"},
+        {"name": "Sir Teacher Contact UK Lvl 3", "tier": "approval_only"},
+        {"name": "Ali", "tier": "draft"},
+        {"name": "Bilal", "tier": "draft"},
+        {"name": "Dilawar Bhai", "tier": "draft"},
+        {"name": "Friend Contact", "tier": "draft"},
+        {"name": "Class Fellow Ajmal UK Lvl 3", "tier": "draft"},
+        {"name": "Own Secondary 🪼", "aliases": ["Own Secondary"],
+         "tier": "alert_only", "self": True},
     ],
 }
 
@@ -62,21 +69,66 @@ class ApprovalQueueTest(unittest.TestCase):
         return [json.loads(l) for l in
                 self.queue.read_text(encoding="utf-8").splitlines() if l.strip()]
 
+    def tier(self, *argv):
+        return json.loads(self.run_cli("tier", *argv).stdout)
+
     # ------------------------------------------------------------- tiers
-    def test_tier_resolution(self):
+    def test_tier_resolution_exact_names(self):
         cases = [
             (("tier", "--chat", "🫠"), "approval_only"),
             (("tier", "--chat", "Close Contact"), "approval_only"),
-            (("tier", "--chat", "Sister 💕"), "approval_only"),
-            (("tier", "--chat", "Mama"), "approval_only"),
+            (("tier", "--chat", "Sister"), "approval_only"),
+            (("tier", "--chat", "Abu Je"), "approval_only"),
+            (("tier", "--chat", "Sir Teacher Contact UK Lvl 3"), "approval_only"),
+            (("tier", "--chat", "Friend Contact"), "draft"),          # known dost
+            (("tier", "--chat", "Class Fellow Ajmal UK Lvl 3"), "draft"),
+            (("tier", "--chat", "Dilawar Bhai"), "draft"),    # exact poora naam
             (("tier", "--chat", "Ali"), "draft"),
-            (("tier", "--chat", "Alina"), "draft"),  # 'Ali' substring nahi
+            # exact match: partial/substring naam listed nahi = alert_only
+            (("tier", "--chat", "Sister 💕"), "alert_only"),
+            (("tier", "--chat", "Alina"), "alert_only"),
             (("tier", "--chat", "Unknown", "--sender", "Unknown"), "alert_only"),
             (("tier", "--chat", "Ali", "--group"), "alert_only"),
         ]
         for argv, want in cases:
-            out = json.loads(self.run_cli(*argv).stdout)
-            self.assertEqual(out["tier"], want, argv)
+            self.assertEqual(self.tier(*argv[1:])["tier"], want, argv)
+
+    def test_group_sender_name_never_drafts(self):
+        # Group mein sender ka naam Close Contact/Sister jaisa ho tab bhi
+        # alert_only — group check naam match se pehle hai.
+        for sender in ("🫠", "Close Contact", "Sister", "Sir Teacher Contact UK Lvl 3"):
+            out = self.tier("--chat", "Class Group", "--sender", sender, "--group")
+            self.assertEqual(out["tier"], "alert_only", sender)
+            self.assertEqual(out["reason"], "group_default", sender)
+
+    def test_unknown_and_business_sender_alert_only(self):
+        out = self.tier("--chat", "Some Business", "--sender", "Ahmed Khan")
+        self.assertEqual(out["tier"], "alert_only")
+        # DM mein sender display-name impersonation tier nahi badalta:
+        # chat unknown business hai, sender 'Sister' likha ho tab bhi.
+        out = self.tier("--chat", "Some Business", "--sender", "Sister")
+        self.assertEqual(out["tier"], "alert_only")
+
+    def test_prime_self_never_drafts(self):
+        for chat in ("Own Secondary 🪼", "Own Secondary"):
+            out = self.tier("--chat", chat)
+            self.assertEqual(out["tier"], "alert_only", chat)
+            self.assertEqual(out["reason"], "self", chat)
+        self.run_cli("add", "--chat", "Own Secondary 🪼", "--draft", "hi", expect=1)
+
+    def test_generic_alias_never_matches(self):
+        for chat in ("Bhai", "Mama", "Ammi", "Abu", "Papa", "Behen",
+                     "Ali Bhai", "Mama Ji"):
+            out = self.tier("--chat", chat)
+            self.assertEqual(out["tier"], "alert_only", chat)
+        # tiers.json mein generic alias galti se aa bhi jaye to match nahi
+        sys.path.insert(0, str(HERE))
+        import approval_queue as aq
+        bad = {**TIERS, "contacts": [
+            {"name": "Family", "aliases": ["Bhai", "Mama"],
+             "tier": "approval_only"}]}
+        self.assertEqual(aq.resolve_tier(bad, "Bhai")["tier"], "alert_only")
+        self.assertEqual(aq.resolve_tier(bad, "Mama")["tier"], "alert_only")
 
     def test_alert_only_add_refused_unless_force(self):
         self.run_cli("add", "--chat", "Unknown", "--sender", "Unknown",
@@ -135,6 +187,19 @@ class ApprovalQueueTest(unittest.TestCase):
         self.add()
         self.assertEqual(oct(os.stat(self.queue).st_mode & 0o777), "0o600")
 
+    def test_stuck_sending_surfaces_failed_no_retry(self):
+        rid = self.add()
+        recs = self.records()
+        recs[0]["status"] = "sending"
+        recs[0]["updated_at"] = int(time.time()) - 3600
+        self.queue.write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs))
+        self.run_cli("list")
+        rec = self.records()[0]
+        self.assertEqual(rec["status"], "failed")
+        self.assertEqual(rec["history"][-1]["event"], "send_uncertain")
+        self.assertEqual(rec["id"], rid)
+
     # --------------------------------------------------- recipient resolve
     def test_resolve_recipient_by_name_and_hash_no_leak(self):
         sys.path.insert(0, str(HERE))
@@ -156,6 +221,161 @@ class ApprovalQueueTest(unittest.TestCase):
             aq.resolve_recipient("Ali", aq.chat_key(fake_jid), db=db), fake_jid)
         with self.assertRaises(SystemExit):
             aq.resolve_recipient("Nobody", db=db)
+
+
+class DecisionTest(unittest.TestCase):
+    """Dashboard apply_decision: fake db + fake pipeline runner."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.queue = root / "approval-queue.jsonl"
+        self.db = root / "wacli.db"
+        self.jid = FAKE_TO + "@s.whatsapp.net"
+        conn = sqlite3.connect(self.db)
+        conn.execute("CREATE TABLE chats (jid TEXT, name TEXT)")
+        conn.execute("CREATE TABLE messages (chat_jid TEXT, msg_id TEXT,"
+                     " ts INTEGER, from_me INTEGER, text TEXT,"
+                     " reaction_to_id TEXT)")
+        conn.execute("INSERT INTO chats VALUES (?, ?)", (self.jid, "Ali"))
+        conn.commit()
+        conn.close()
+        sys.path.insert(0, str(HERE))
+        import approval_queue as aq
+        self.aq = aq
+        self.pipeline_calls = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_draft(self, created_at=None, bubbles=("Theek hai",)):
+        now = int(time.time())
+        rec = {
+            "id": "aq-test01", "status": "pending", "tier": "draft",
+            "tier_reason": "name", "chat_name": "Ali", "sender": "Ali",
+            "group": None, "chat_hash": None,
+            "incoming": {"previews": ["kal milte hain?"], "quoted": None,
+                         "count": 1, "time_pkt": None, "msg_id": None,
+                         "ts": None},
+            "draft_bubbles": list(bubbles), "note": None, "revision": 1,
+            "created_at": created_at or now, "updated_at": now,
+            "expires_at": now + 3600, "history": [],
+        }
+        self.queue.write_text(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec
+
+    def add_message(self, ts, from_me, text="x", msg_id=None):
+        conn = sqlite3.connect(self.db)
+        conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,NULL)",
+                     (self.jid, msg_id or f"m{ts}{from_me}", ts, from_me, text))
+        conn.commit()
+        conn.close()
+
+    def fake_runner(self, argv):
+        self.pipeline_calls.append(argv)
+        # Pipeline sent bubbles thread mein likhta hai (asal daemon ki tarah)
+        bubbles = [argv[i + 1] for i, a in enumerate(argv)
+                   if a == "--message"]
+        for b in bubbles:
+            self.add_message(int(time.time()), 1, b,
+                             msg_id=f"sent{time.time_ns()}")
+        return 0, '{"ok": true}', ""
+
+    def decide(self, decision="approve", revision=1, bubbles=None,
+               rid="aq-test01"):
+        return self.aq.apply_decision(
+            rid, revision, decision, bubbles=bubbles, queue=self.queue,
+            db=self.db, runner=self.fake_runner, verify_timeout=3)
+
+    def record(self):
+        return json.loads(self.queue.read_text().splitlines()[0])
+
+    def test_approve_sends_strict_and_verifies(self):
+        self.make_draft()
+        res = self.decide()
+        self.assertEqual(res["status"], "sent")
+        self.assertTrue(res["ok"])
+        self.assertIn("--strict", self.pipeline_calls[0])
+        rec = self.record()
+        self.assertEqual(rec["status"], "sent")
+        self.assertEqual(rec["incoming"]["previews"], [])  # scrub
+        self.assertEqual(rec["draft_bubbles"], ["Theek hai"])  # audit
+
+    def test_repeat_decision_conflict_no_double_send(self):
+        self.make_draft()
+        self.assertEqual(self.decide()["status"], "sent")
+        res = self.decide()  # wahi id+revision dobara
+        self.assertEqual(res["status"], "conflict")
+        self.assertEqual(len(self.pipeline_calls), 1)  # double-send nahi
+
+    def test_revision_mismatch_conflict_no_send(self):
+        self.make_draft()
+        res = self.decide(revision=99)
+        self.assertEqual(res["status"], "conflict")
+        self.assertEqual(self.pipeline_calls, [])
+        self.assertEqual(self.record()["status"], "pending")
+
+    def test_unknown_draft_not_found(self):
+        self.make_draft()
+        self.assertEqual(self.decide(rid="aq-nope00")["status"], "not_found")
+
+    def test_reject_decision_scrubs(self):
+        self.make_draft()
+        res = self.decide("reject")
+        self.assertEqual(res["status"], "rejected")
+        rec = self.record()
+        self.assertEqual(rec["status"], "rejected")
+        self.assertEqual(rec["draft_bubbles"], [])
+        self.assertEqual(self.pipeline_calls, [])
+
+    def test_edit_approve_replaces_bubbles_and_bumps_revision(self):
+        self.make_draft(bubbles=("purana",))
+        res = self.decide("edit_approve", bubbles=["naya bubble"])
+        self.assertEqual(res["status"], "sent")
+        rec = self.record()
+        self.assertEqual(rec["draft_bubbles"], ["naya bubble"])
+        self.assertEqual(rec["revision"], 2)
+        sent = [a for a in self.pipeline_calls[0]]
+        self.assertIn("naya bubble", sent)
+        self.assertNotIn("purana", sent)
+
+    def test_edit_approve_invalid_bubbles_failed_pending(self):
+        self.make_draft()
+        for bad in ([], [""], ["x"] * 11, "notalist", None):
+            res = self.decide("edit_approve", bubbles=bad)
+            self.assertEqual(res["status"], "failed", bad)
+            self.assertEqual(self.record()["status"], "pending")
+        self.assertEqual(self.pipeline_calls, [])
+
+    def test_stale_when_owner_already_replied(self):
+        created = int(time.time()) - 600
+        self.make_draft(created_at=created)
+        self.add_message(created + 60, 1, "khud reply kar diya")
+        res = self.decide()
+        self.assertEqual(res["status"], "stale")
+        self.assertEqual(self.pipeline_calls, [])  # send nahi hua
+        rec = self.record()
+        self.assertEqual(rec["status"], "stale")
+        self.assertEqual(rec["draft_bubbles"], [])  # scrub
+
+    def test_stale_when_newer_incoming(self):
+        created = int(time.time()) - 600
+        self.make_draft(created_at=created)
+        self.add_message(created + 60, 0, "naya message")
+        res = self.decide()
+        self.assertEqual(res["status"], "stale")
+        self.assertEqual(self.pipeline_calls, [])
+
+    def test_pipeline_failure_failed_no_retry(self):
+        self.make_draft()
+        res = self.aq.apply_decision(
+            "aq-test01", 1, "approve", queue=self.queue, db=self.db,
+            runner=lambda argv: (1, "", "seen fail"), verify_timeout=1)
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(self.record()["status"], "failed")
+        # repeat decision bhi send nahi karega (consume ho chuka)
+        res = self.decide()
+        self.assertEqual(res["status"], "conflict")
 
 
 if __name__ == "__main__":
