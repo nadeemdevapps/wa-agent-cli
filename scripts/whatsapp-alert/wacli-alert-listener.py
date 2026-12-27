@@ -51,7 +51,20 @@ wake us se tez ho hi nahi sakta — seen is liye listener khud karta
 hai (measured DB-insert se seen socket tak <1ms), aur agent reply
 fast pipeline (typing 3-4s) se total 10-15s ke andar de. Window expiry
 par khud khatam; aam chats ka 45/15s debounce waisa hi rehta hai.
-Live chat mein owner khud reply kar de to alert phir bhi cancel.
+
+Live alert seen par KABHI cancel nahi hota (2026-12-28 audit fix):
+seen listener khud bhejta hai ya owner phone par kar deta hai, dono
+surat mein alert queue hota hai taake agent ko message ka pata chale
+(12 live seen mein sirf 1 alert wala bug yahi tha). Scan ke waqt live
+tha to window expire/switch honay par bhi alert jata hai (note sirf
+tab jab window ab bhi usi chat ki ho). owner khud reply kar de to
+cancel ki jagah `live_observe` alert jata hai — agent context update
+kare, jawab na de.
+
+Observe mode (`live-on --mode observe`, default): seen foran waisa hi,
+har incoming par `live_observe` alert, lekin agent sirf context ke
+liye jaagta hai aur `live-reply` code mein refuse hota hai jab tak
+owner "sambhal lo" keh kar mode reply par switch na kar de.
 """
 import hashlib
 import json
@@ -140,6 +153,10 @@ def load_live_window(now=None):
     data["expires_at"] = min(expires, cap, now + 240 * 60)
     if data["expires_at"] <= now:
         return None
+    # Mode normalize: purani file (mode nahi) reply thi, waisa hi rakho;
+    # ghalat value bhi reply (seen/alert raasta mode se nahi rukta).
+    if data.get("mode") not in ("observe", "reply"):
+        data["mode"] = "reply"
     return data
 
 
@@ -495,8 +512,18 @@ def scan(conn, state, now=None, seen_runner=None):
                     and (row["text"] or row["display_text"] or row["media_type"]) \
                     and (not row["ts"] or not pending[key]["ts"]
                          or row["ts"] >= pending[key]["ts"] - 5):
-                log(f"pending alert cancel (reply ho gaya): {pending[key]['sender']}")
-                del pending[key]
+                if pending[key].get("live"):
+                    # Live: cancel nahi. owner khud reply kar chuka hai,
+                    # agent ko live_observe alert se khabar mile taake
+                    # context fresh rahe; jawab agent nahi dega.
+                    pending[key]["own_replied"] = True
+                    pending[key]["deadline"] = min(
+                        pending[key]["deadline"], now)
+                    log("live own-reply: observe alert jayega, "
+                        f"cancel nahi: {pending[key]['sender']}")
+                else:
+                    log(f"pending alert cancel (reply ho gaya): {pending[key]['sender']}")
+                    del pending[key]
                 changed += 1
             continue
         if jid.endswith(("@newsletter", "@bot", "@broadcast")):
@@ -547,6 +574,8 @@ def scan(conn, state, now=None, seen_runner=None):
                  "first_rowid": row["rowid"], "last_rowid": row["rowid"],
                  "first_seen_wall": now, "ts": row["ts"],
                  "important": important, "live": is_live,
+                 "live_mode": live_window.get("mode") if is_live else None,
+                 "own_replied": False,
                  "deadline": now + wait}
             pending[key] = p
         p["sender"] = sender
@@ -558,6 +587,12 @@ def scan(conn, state, now=None, seen_runner=None):
         p["last_rowid"] = row["rowid"]
         p["ts"] = row["ts"]
         p["live"] = bool(p.get("live") or is_live)
+        if is_live:
+            p["live_mode"] = live_window.get("mode")
+        # Naya incoming aya hai: own-reply is se pehle wala tha, ab
+        # aakhri incoming unanswered hai (observe sirf tab jab reply
+        # aakhri incoming ke BAAD ho).
+        p["own_replied"] = False
         if is_live and seen_receipts is not None:
             # Seen scan mein ja chuka; flush dobara nahi bhejega.
             p["seen_sent"] = True
@@ -601,6 +636,8 @@ def flush_due(conn, state, now=None, seen_runner=None):
         if not p.get("live"):
             p["live"] = True
             p["deadline"] = now
+        # Mode switch (observe<->reply) pending par bhi lagu ho.
+        p["live_mode"] = window.get("mode")
     due = [k for k, p in pending.items() if p["deadline"] <= now]
     if not due:
         return 0
@@ -617,9 +654,13 @@ def flush_due(conn, state, now=None, seen_runner=None):
                         OR media_type IS NOT NULL)
                    AND (ts IS NULL OR ? IS NULL OR ts >= ? - 5)
                    LIMIT 1""", (jid, p["last_rowid"], p["ts"], p["ts"])).fetchone()
-            if replied:
+            if replied and not p.get("live"):
                 log(f"alert cancel final check par (reply ho gaya): {p['sender']}")
                 continue
+            if replied:
+                # Live: owner khud reply kar chuka — cancel ki jagah
+                # live_observe alert, agent context update kare.
+                p["own_replied"] = True
             chat = conn.execute(
                 "SELECT unread_count, read_through_rowid, unread, read_through_ts FROM chats WHERE jid=?",
                 (jid,)).fetchone()
@@ -636,10 +677,18 @@ def flush_due(conn, state, now=None, seen_runner=None):
                               or (p["ts"] and (chat[3] or 0) >= p["ts"]
                                   and (chat[0] or 0) == 0)))
         window = load_live_window(now)
+        # Scan-time live flag: window expire/switch ho jaye tab bhi
+        # alert jata hai (agent ko khabar milna lazmi hai).
+        was_live = bool(p.get("live"))
         # Hash match lazmi: window switch ho jaye to pehli chat ko
         # ghalat seen/note nahi jata.
-        live = bool(p.get("live")) and bool(
+        live = was_live and bool(
             window and window.get("chat_hash") == key)
+        live_mode = (window.get("mode") if live and window
+                     else p.get("live_mode")) if was_live else None
+        own_replied = bool(p.get("own_replied"))
+        observe = bool(was_live and (live_mode == "observe"
+                                     or own_replied))
         seen_receipts = p.get("seen_receipts")
         seen_latency_ms = p.get("seen_latency_ms")
         if live and jid and not p.get("seen_sent"):
@@ -651,13 +700,24 @@ def flush_due(conn, state, now=None, seen_runner=None):
                 runner=seen_runner)
             log(f"live seen receipts={seen_receipts} "
                 f"latency_ms={seen_latency_ms}")
-        elif seen:
-            # owner ne window ke andar parh liya: alert bilkul cancel.
+        elif seen and not was_live:
+            # owner ne window ke andar parh liya: aam chat ka alert
+            # cancel. Live alert seen par kabhi cancel nahi — seen
+            # listener ka apna ho ya phone ka, agent ko khabar milegi.
             log(f"alert cancel (seen ho gaya): {p['sender']}")
             continue
         reasons = p.get("reasons", [])
+        if own_replied:
+            alert_text = ("owner ne khud reply kar diya hai — sirf "
+                          "context update karo, jawab na do.")
+        elif observe:
+            alert_text = ("Observe mode: sirf context ke liye parho, "
+                          "jawab na do jab tak owner sambhalne ko na kahe.")
+        else:
+            alert_text = None
         alerts.append({
-            "type": "message",
+            "type": "live_observe" if observe else "message",
+            "alert_text": alert_text,
             "ts": p["ts"],
             "time_pkt": time_pkt(p["ts"]),
             "sender": p["sender"],
@@ -671,7 +731,10 @@ def flush_due(conn, state, now=None, seen_runner=None):
             "mention": "mention" in reasons,
             "quote_reply": "quote_reply" in reasons,
             "msg_id": p["msg_ids"][-1] if p["msg_ids"] else None,
-            "live": live,
+            "live": was_live,
+            "live_window_active": live,
+            "live_mode": live_mode,
+            "own_replied": own_replied,
             "live_note": window.get("note") if live and window else None,
             "seen_failed": bool(p.get("live") and seen_receipts is None),
             "seen_receipts": seen_receipts,

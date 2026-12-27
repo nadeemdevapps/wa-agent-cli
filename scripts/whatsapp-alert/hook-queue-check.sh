@@ -51,6 +51,9 @@ for line in data[:last_nl + 1].decode("utf-8", "replace").splitlines() if last_n
                    "msg_id": a.get("msg_id"),
                    "incoming_ts": a.get("incoming_ts") or a.get("ts"),
                    "live": a.get("live", False),
+                   "live_window_active": a.get("live_window_active"),
+                   "live_mode": a.get("live_mode"),
+                   "own_replied": a.get("own_replied", False),
                    "live_note": a.get("live_note"),
                    "seen_receipts": a.get("seen_receipts"),
                    "seen_failed": a.get("seen_failed", False)})

@@ -59,8 +59,15 @@ Live handling window (2026-12-28): owner kisi chat ki handling window
 de to `live-on --chat X --minutes N [--note "..."]` chalao. Abhi live
 mode sirf us chat ke liye hai jis ki tiers entry mein `live_allowed`
 true ho (Close Contact); doosri chat/group/self/alert_only par `--force`
-lazmi hai. Listener us chat par zero-debounce + foran seen karta hai,
-agent `live-reply --chat X --draft "..." --msg-id <id>` se jawab deta
+lazmi hai. Listener us chat par zero-debounce + foran seen karta hai.
+
+Mode (default `observe` — owner aksar pehle bas parhwata hai, phir
+"sambhal lo" kehta hai): observe mein seen foran, har incoming par
+`live_observe` alert, agent sirf context ke liye jaagta hai aur
+`live-reply` code mein refuse hota hai. owner "sambhal lo" kahe to
+`live-mode reply` (ek command, expiry/note waisa hi), "bas parho"
+kahe to `live-mode observe`. Reply mode mein agent
+`live-reply --chat X --draft "..." --msg-id <id>` se jawab deta
 hai — msg-id lazmi, stale/duplicate par fail-closed, draft/approval
 nahi kyunke window hi authorisation hai. Adaptive delay: conversation
 start par typing 1.6-2.6s (total ~15s tak), continuous conversation
@@ -944,7 +951,18 @@ def load_live_window(now: float | None = None) -> dict | None:
     data["expires_at"] = min(expires, cap, now + 240 * 60)
     if data["expires_at"] <= now:
         return None
+    # Purani file (mode nahi) reply thi; ghalat value bhi reply.
+    if data.get("mode") not in ("observe", "reply"):
+        data["mode"] = "reply"
     return data
+
+
+def _write_live_window(data: dict) -> None:
+    LIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = LIVE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, LIVE_FILE)
 
 
 def _live_failure_alert(chat_name: str, reason: str) -> None:
@@ -1083,19 +1101,34 @@ def cmd_live_on(args) -> int:
         warning = (f"purani live window '{existing.get('chat_name')}' "
                    "hat gayi, ab sirf ye chat live hai")
     data = {"chat_name": args.chat, "chat_hash": chat_key(recipient),
-            "tier": res["tier"],
+            "tier": res["tier"], "mode": args.mode,
             "started_at": now_ts(),
             "expires_at": now_ts() + int(args.minutes * 60),
             "note": args.note or None}
-    LIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = LIVE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, LIVE_FILE)
+    _write_live_window(data)
     print(json.dumps({"live": True, "chat": args.chat,
-                      "tier": res["tier"], "minutes": args.minutes,
+                      "tier": res["tier"], "mode": args.mode,
+                      "minutes": args.minutes,
                       "expires_at": data["expires_at"],
                       **({"warning": warning} if warning else {})},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_live_mode(args) -> int:
+    """Chalti window ka mode badlo: owner 'sambhal lo' kahe to
+    `live-mode reply`, 'bas parho' kahe to `live-mode observe`.
+    Expiry/note/chat waisa hi rehta hai; seen raasta nahi badalta."""
+    data = load_live_window()
+    if data is None:
+        raise SystemExit("live window on nahi hai — pehle live-on karo")
+    data["mode"] = args.mode
+    if args.note is not None:
+        data["note"] = args.note or None
+    _write_live_window(data)
+    print(json.dumps({"live": True, "chat": data.get("chat_name"),
+                      "mode": args.mode,
+                      "seconds_left": int(data["expires_at"] - time.time())},
                      ensure_ascii=False))
     return 0
 
@@ -1121,6 +1154,7 @@ def cmd_live_status(args) -> int:
         print(json.dumps({"live": False}, ensure_ascii=False))
         return 0
     print(json.dumps({"live": True, "chat": data.get("chat_name"),
+                      "mode": data.get("mode"),
                       "note": data.get("note"),
                       "seconds_left": int(data["expires_at"] - time.time())},
                      ensure_ascii=False))
@@ -1140,6 +1174,13 @@ def cmd_live_reply(args) -> int:
     if chat_key(recipient) != data.get("chat_hash"):
         raise SystemExit("live window is chat ke liye nahi hai — "
                          "kuch nahi bheja")
+    if data.get("mode") == "observe":
+        # Observe = bas parho. Jawab tab hi jab owner 'sambhal lo'
+        # keh kar live-mode reply kar de; dry-run bhi refuse taake
+        # halat hamesha wazeh rahe.
+        raise SystemExit("observe mode hai — live-reply band hai, kuch "
+                         "nahi bheja. owner sambhalne ko kahe to pehle "
+                         "`live-mode reply` chalao.")
     bubbles = validate_bubbles(args.draft)
     if bubbles is None:
         raise SystemExit("draft bubbles ghalat hain — kuch nahi bheja")
@@ -1280,12 +1321,24 @@ def main(argv=None) -> int:
                         help="live handling window on karo (zero debounce + foran seen)")
     lo.add_argument("--chat", required=True)
     lo.add_argument("--minutes", type=float, default=30)
+    lo.add_argument("--mode", default="observe",
+                    choices=("observe", "reply"),
+                    help="observe (default) = seen foran + alert, jawab "
+                         "band; reply = live-reply allowed")
     lo.add_argument("--note", default="",
                     help="window ki hidayat (masalan lehja), agent ko alert mein milti hai")
     lo.add_argument("--force", action="store_true",
                     help="live_allowed ke ilawa chat/group/self par bhi "
                          "(sirf owner kahe ya test number test ho to)")
     lo.set_defaults(fn=cmd_live_on)
+
+    lm = sub.add_parser("live-mode",
+                        help="chalti live window ka mode badlo "
+                             "(observe=bas parho, reply=sambhal lo)")
+    lm.add_argument("mode", choices=("observe", "reply"))
+    lm.add_argument("--note", default=None,
+                    help="nayi hidayat (na do to purani note rehti hai)")
+    lm.set_defaults(fn=cmd_live_mode)
 
     lf = sub.add_parser("live-off", help="live handling window band karo")
     lf.set_defaults(fn=cmd_live_off)

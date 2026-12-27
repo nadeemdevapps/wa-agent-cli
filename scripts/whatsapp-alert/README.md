@@ -110,7 +110,15 @@ Measured: DB insert se seen socket tak 0.61ms (synthetic), Own Secondary par
 socket roundtrip median 0.77ms. WhatsApp network se sender ke phone
 tak blue ticks ka waqt hamaray control mein nahi. Adaptive delay:
 start total 15s tak, continuous total 3-6s (detail approval README).
-owner khud reply kar de to live alert bhi cancel. Window
+Live alert seen par kabhi cancel nahi hota — listener ka apna seen
+ho ya owner ka phone seen, alert queue hota hai (2026-12-28 audit
+fix: pehle 12 live seen mein sirf 1 alert pohancha tha). Scan ke waqt
+live tha to window expire/switch honay par bhi alert jata hai; note
+sirf tab jab window ab bhi usi chat ki ho (`live_window_active`).
+owner khud reply kar de to cancel ki jagah `live_observe` alert
+(`own_replied: true`, alert_text mein saaf ke jawab na do) taake
+agent context update kare. Mode observe (default) mein har incoming
+`live_observe` alert hai; reply mode mein aam live alert. Window
 expiry/`live-off` par khatam, aam 45/15s debounce waisa hi rehta hai.
 receipts=0 aam tor par matlab chat pehle se read thi (phone seen).
 Env: `WACLI_LIVE_WINDOW_FILE`, `WACLI_BIN`, `WACLI_DELEGATE_SOCKET`.

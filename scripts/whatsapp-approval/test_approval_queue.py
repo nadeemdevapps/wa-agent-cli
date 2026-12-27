@@ -492,6 +492,36 @@ class LiveWindowTest(unittest.TestCase):
         self.assertIn("warning", out)
         self.run_cli("live-off")
 
+    def test_observe_default_refuse_and_mode_switch(self):
+        root = Path(self.tmp.name)
+        self.env["WACLI_DB"] = str(self._fake_db(root))
+        # Default mode observe hai (owner pehle bas parhwata hai).
+        out = json.loads(self.run_cli(
+            "live-on", "--chat", "🫠", "--minutes", "5").stdout)
+        self.assertEqual(out["mode"], "observe")
+        out = json.loads(self.run_cli("live-status").stdout)
+        self.assertEqual(out["mode"], "observe")
+        # Observe mein live-reply code se refuse, kuch nahi jata.
+        proc = self.run_cli("live-reply", "--chat", "🫠",
+                            "--draft", "Ge", "--msg-id", "m1", expect=1)
+        self.assertIn("observe", proc.stderr + proc.stdout)
+        # 'Sambhal lo' par ek command se reply mode; expiry qaim.
+        out = json.loads(self.run_cli("live-mode", "reply").stdout)
+        self.assertEqual(out["mode"], "reply")
+        self.assertGreater(out["seconds_left"], 0)
+        # Reply mode mein observe wali rok nahi; msg na milne par
+        # fail-closed rok lagti hai (fake DB mein incoming nahi).
+        proc = self.run_cli("live-reply", "--chat", "🫠",
+                            "--draft", "Ge", "--msg-id", "m1", expect=1)
+        self.assertNotIn("observe mode hai", proc.stderr + proc.stdout)
+        # Wapas observe bhi ek command se.
+        out = json.loads(self.run_cli(
+            "live-mode", "observe", "--note", "bas parho").stdout)
+        self.assertEqual(out["mode"], "observe")
+        self.run_cli("live-off")
+        # Window na ho to live-mode bhi refuse.
+        self.run_cli("live-mode", "reply", expect=1)
+
     def test_corrupt_live_file_no_crash_and_clamp(self):
         aq = self._aq()
         aq.LIVE_FILE = self.live

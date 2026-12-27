@@ -212,9 +212,15 @@ message nahi jata.
 
 ## Live handling window (2026-12-28, audit fixes same day)
 
-`live-on --chat X --minutes N [--note "..."] [--force]` /
-`live-status` / `live-off` /
-`live-reply --chat X --draft "..." --msg-id <id> [--mode auto|start|continuous]`.
+`live-on --chat X --minutes N [--mode observe|reply] [--note "..."] [--force]` /
+`live-mode observe|reply [--note "..."]` / `live-status` / `live-off` /
+`live-reply --chat X --draft "..." --msg-id <id> [--mode auto|start|continuous]`
+(live-reply wala `--mode` adaptive delay hai, window mode nahi).
+Window mode default **observe** hai: seen foran + har incoming par
+`live_observe` alert, agent sirf context ke liye jaagta hai aur
+`live-reply` code mein refuse hota hai. owner "sambhal lo" kahe to
+`live-mode reply`, "bas parho" kahe to `live-mode observe` — ek
+command, expiry/note qaim, seen raasta waisa hi.
 Abhi live mode sirf tiers entry `live_allowed: true` wali chat
 (Close Contact) ke liye hai; doosri chat/group/self/alert_only par `--force`
 lazmi hai (test number par test bhi `--force` se). Window switch par
@@ -242,4 +248,4 @@ dashboard snapshot/counts/pending aur dashboard decision mein kabhi
 nahi aati — Muse khud main chat mein manage karta hai; queue record
 mehfooz rehta hai. Kharab live file crash nahi karti, expiry 240
 minute par clamp hai. Window file `live-window.json` (0600) mein sirf
-chat naam + hash + tier + expiry + note hai.
+chat naam + hash + tier + mode + expiry + note hai.

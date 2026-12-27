@@ -190,12 +190,13 @@ class ListenerTest(unittest.TestCase):
 
     # --- live handling window (2026-12-28) ---
 
-    def write_live(self, chat=OTHER, expires=NOW + 1800, note="halka naraz"):
+    def write_live(self, chat=OTHER, expires=NOW + 1800, note="halka naraz",
+                   mode="reply"):
         with open(listener.LIVE_FILE, "w") as f:
             json.dump({"chat_name": "Ali",
                        "chat_hash": listener.chat_key(chat),
                        "started_at": int(NOW), "expires_at": int(expires),
-                       "note": note}, f)
+                       "mode": mode, "note": note}, f)
         listener._live_cache.update(mtime=None, data=None)
 
     def test_live_window_zero_debounce_and_seen_immediate(self):
@@ -257,7 +258,10 @@ class ListenerTest(unittest.TestCase):
             self.conn, self.state, now=NOW + 1,
             seen_runner=fake_seen), 1)
         (a,) = self.queue()
-        self.assertFalse(a["live"])
+        # Scan-time live tha: alert phir bhi aya, lekin window ab is
+        # chat ki nahi — note nahi, window_active False.
+        self.assertTrue(a["live"])
+        self.assertFalse(a["live_window_active"])
         self.assertIsNone(a["live_note"])
         self.assertEqual(len(seen_calls), 1)  # flush par dobara nahi
         self.assertEqual(a["seen_receipts"], 1)
@@ -302,6 +306,91 @@ class ListenerTest(unittest.TestCase):
             self.conn, self.state, now=NOW, seen_runner=fail_seen), 1)
         (a,) = self.queue()
         self.assertTrue(a["seen_failed"])
+
+    # --- seen race audit fixes (2026-12-28) ---
+
+    def _seen_runner(self, receipts=1):
+        calls = []
+        def fake(argv):
+            calls.append(argv)
+            return 0, json.dumps({"receipts": receipts}), ""
+        return calls, fake
+
+    def test_live_listener_seen_does_not_cancel_alert(self):
+        # Listener ka apna seen DB read-through update kar deta hai;
+        # flush par seen=True milne par bhi alert queue ho (bug: 11/12
+        # live alerts seen-cancel ho rahe thay).
+        self.write_live(chat=OTHER)
+        self.add(chat=OTHER, chat_name="Ali", text="live hello")
+        calls, fake = self._seen_runner(receipts=1)
+        listener.scan(self.conn, self.state, now=NOW, seen_runner=fake)
+        self.conn.execute("INSERT INTO chats VALUES (?,?,?,?,?)",
+                          (OTHER, 0, 0, self.rowid, int(NOW)))
+        self.conn.commit()
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW, seen_runner=fake), 1)
+        (a,) = self.queue()
+        self.assertTrue(a["live"]); self.assertEqual(a["type"], "message")
+
+    def test_live_phone_seen_first_still_alerts(self):
+        # Phone seen pehle: listener seen par receipts=0, chat pehle se
+        # read-through — phir bhi alert jaye.
+        self.write_live(chat=OTHER)
+        self.add(chat=OTHER, chat_name="Ali", text="phone par parha")
+        self.conn.execute("INSERT INTO chats VALUES (?,?,?,?,?)",
+                          (OTHER, 0, 0, self.rowid, int(NOW)))
+        self.conn.commit()
+        calls, fake = self._seen_runner(receipts=0)
+        listener.scan(self.conn, self.state, now=NOW, seen_runner=fake)
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW, seen_runner=fake), 1)
+        (a,) = self.queue()
+        self.assertTrue(a["live"]); self.assertEqual(a["seen_receipts"], 0)
+
+    def test_live_own_reply_same_scan_observe_alert(self):
+        # Incoming + owner ka reply ek hi scan mein: cancel nahi,
+        # live_observe alert jaye taake agent context update kare.
+        self.write_live(chat=OTHER)
+        self.add(chat=OTHER, chat_name="Ali", text="hello")
+        self.add(chat=OTHER, chat_name="Ali", text="mera jawab",
+                 from_me=1, ts=NOW + 2)
+        calls, fake = self._seen_runner()
+        listener.scan(self.conn, self.state, now=NOW + 2, seen_runner=fake)
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW + 2, seen_runner=fake), 1)
+        (a,) = self.queue()
+        self.assertEqual(a["type"], "live_observe")
+        self.assertTrue(a["own_replied"])
+        self.assertIn("khud reply", a["alert_text"])
+
+    def test_live_observe_mode_alert_type(self):
+        self.write_live(chat=OTHER, mode="observe",
+                        note="bas parho jawab na do")
+        self.add(chat=OTHER, chat_name="Ali", text="observe hello")
+        calls, fake = self._seen_runner()
+        listener.scan(self.conn, self.state, now=NOW, seen_runner=fake)
+        self.assertEqual(len(calls), 1)  # seen observe mein bhi foran
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW, seen_runner=fake), 1)
+        (a,) = self.queue()
+        self.assertEqual(a["type"], "live_observe")
+        self.assertEqual(a["live_mode"], "observe")
+        self.assertFalse(a["own_replied"])
+
+    def test_live_expire_after_scan_alert_still_queued(self):
+        self.write_live(chat=OTHER, expires=NOW + 5)
+        self.add(chat=OTHER, chat_name="Ali", text="expire race")
+        calls, fake = self._seen_runner()
+        listener.scan(self.conn, self.state, now=NOW, seen_runner=fake)
+        self.conn.execute("INSERT INTO chats VALUES (?,?,?,?,?)",
+                          (OTHER, 0, 0, self.rowid, int(NOW)))
+        self.conn.commit()
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW + 10, seen_runner=fake), 1)
+        (a,) = self.queue()
+        self.assertTrue(a["live"])
+        self.assertFalse(a["live_window_active"])
+        self.assertIsNone(a["live_note"])
 
     def test_seen_via_socket_direct(self):
         # Daemon socket par seedha request: subprocess spawn nahi.
