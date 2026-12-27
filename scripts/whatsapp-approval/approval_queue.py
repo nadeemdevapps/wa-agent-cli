@@ -55,7 +55,17 @@ Examples:
   approval_queue.py reject aq-abc123
   approval_queue.py send aq-abc123 --dry-run   # approved draft, kuch nahi jata
 
-Env: WACLI_APPROVAL_QUEUE, WACLI_TIERS_FILE, WACLI_DB, WHATSAPP_SEND_PY.
+Live handling window (2026-12-28): owner kisi chat ki handling window
+de to `live-on --chat X --minutes N [--note "..."]` chalao. Listener us
+chat par zero-debounce + foran seen karta hai, hook agent ko jagata hai,
+agent `live-reply --chat X --draft "..." --msg-id <id>` se fast pipeline
+(typing 3-4s, seen-pause 0) mein jawab deta hai — draft/approval nahi,
+kyunke window hi owner ki authorisation hai. `live-off` / expiry par
+sab purani halat (45/15s debounce, Level 2) par wapas. Window file
+live-window.json (0600) mein sirf chat naam + hash + expiry + note hai.
+
+Env: WACLI_APPROVAL_QUEUE, WACLI_TIERS_FILE, WACLI_DB, WHATSAPP_SEND_PY,
+WACLI_LIVE_WINDOW_FILE.
 """
 from __future__ import annotations
 
@@ -89,6 +99,11 @@ TIERS_FILE = Path(os.environ.get(
     else str(BASE / ".." / ".." / ".." / "tiers.json")))
 DB = Path(os.environ.get(
     "WACLI_DB", os.path.expanduser("~/.local/state/wacli/wacli.db")))
+LIVE_FILE = Path(os.environ.get(
+    "WACLI_LIVE_WINDOW_FILE",
+    str(BASE / "live-window.json")
+    if (BASE / "tiers.json").exists() or BASE.name == "whatsapp-agent"
+    else str(BASE / ".." / ".." / ".." / "live-window.json")))
 
 TIERS = ("approval_only", "draft", "alert_only")
 STATUSES = ("pending", "approved", "sending", "sent", "rejected",
@@ -345,7 +360,8 @@ def redact(text: str, recipient: str) -> str:
 
 def run_pipeline(rec: dict, recipient: str, dry_run: bool,
                  runner=None, strict: bool = True,
-                 timeout: int = SEND_TIMEOUT_SECS) -> tuple[bool, str]:
+                 timeout: int = SEND_TIMEOUT_SECS,
+                 fast: bool = False) -> tuple[bool, str]:
     """Typing pipeline chalao. Strict default hai: seen/typing fail ho
     to message nahi jata (instant-send fingerprint se bachna hai).
     Timeout par uncertain — retry kabhi nahi."""
@@ -353,6 +369,13 @@ def run_pipeline(rec: dict, recipient: str, dry_run: bool,
     argv = [sys.executable, str(script), "--to", recipient, "--json"]
     if strict:
         argv.append("--strict")
+    if fast:
+        # Live window fast path: seen listener pehle hi bhej chuka hai
+        # (pipeline ka seen dobara confirm karta hai, pause 0), typing
+        # 3-4s taake message-arrival se reply total 10-15s ke andar rahe.
+        argv += ["--seen-pause", "0", "--min-typing", "3",
+                 "--max-typing", "4", "--chars-per-sec", "30",
+                 "--bubble-gap", "0.4"]
     for bubble in rec["draft_bubbles"]:
         argv += ["--message", bubble]
     if dry_run:
@@ -820,6 +843,104 @@ def cmd_decision(args) -> int:
     return 0 if res["ok"] else 1
 
 
+# ------------------------------------------------------- live window
+
+def load_live_window(now: float | None = None) -> dict | None:
+    now = time.time() if now is None else now
+    try:
+        data = json.loads(LIVE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("chat_hash"):
+        return None
+    if float(data.get("expires_at") or 0) <= now:
+        return None
+    return data
+
+
+def cmd_live_on(args) -> int:
+    if not (1 <= args.minutes <= 240):
+        raise SystemExit("--minutes 1 se 240 ke darmiyan rakho")
+    recipient = resolve_recipient(args.chat)
+    data = {"chat_name": args.chat, "chat_hash": chat_key(recipient),
+            "started_at": now_ts(),
+            "expires_at": now_ts() + int(args.minutes * 60),
+            "note": args.note or None}
+    LIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = LIVE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, LIVE_FILE)
+    print(json.dumps({"live": True, "chat": args.chat,
+                      "minutes": args.minutes,
+                      "expires_at": data["expires_at"]},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_live_off(args) -> int:
+    try:
+        LIVE_FILE.unlink()
+        off = True
+    except OSError:
+        off = False
+    print(json.dumps({"live": False, "was_on": off}, ensure_ascii=False))
+    return 0
+
+
+def cmd_live_status(args) -> int:
+    data = load_live_window()
+    if data is None:
+        # Expired file pari ho to saaf kar do taake halat wazeh rahe.
+        try:
+            LIVE_FILE.unlink()
+        except OSError:
+            pass
+        print(json.dumps({"live": False}, ensure_ascii=False))
+        return 0
+    print(json.dumps({"live": True, "chat": data.get("chat_name"),
+                      "note": data.get("note"),
+                      "seconds_left": int(data["expires_at"] - time.time())},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_live_reply(args) -> int:
+    """Live window ke andar direct fast reply. Window hi authorisation
+    hai; window na ho/expire ho ya chat match na kare to kuch nahi jata.
+    owner khud us incoming ke baad reply kar chuka ho to bhi ruk jao
+    (us ne chat wapas le li hai)."""
+    t0 = time.time()
+    data = load_live_window()
+    if data is None:
+        raise SystemExit("live window on nahi hai — kuch nahi bheja")
+    recipient = resolve_recipient(args.chat)
+    if chat_key(recipient) != data.get("chat_hash"):
+        raise SystemExit("live window is chat ke liye nahi hai — "
+                         "kuch nahi bheja")
+    bubbles = validate_bubbles(args.draft)
+    if bubbles is None:
+        raise SystemExit("draft bubbles ghalat hain — kuch nahi bheja")
+    if args.msg_id:
+        fresh, reason = check_thread_freshness(
+            {"incoming": {"msg_id": args.msg_id},
+             "created_at": now_ts()}, recipient)
+        if not fresh and reason == "own_reply":
+            raise SystemExit("owner khud reply kar chuke hain — "
+                             "live reply nahi bheja")
+    rec = {"draft_bubbles": bubbles}
+    ok, detail = run_pipeline(rec, recipient, args.dry_run,
+                              strict=True, fast=True)
+    verified = False
+    if ok and not args.dry_run:
+        verified = verify_sent(recipient, bubbles, int(t0))
+    print(json.dumps({"ok": ok, "verified": verified,
+                      "latency_ms": int((time.time() - t0) * 1000),
+                      "detail": detail[-200:] if not ok else ""},
+                     ensure_ascii=False))
+    return 0 if ok else 1
+
+
 def cmd_expire(args) -> int:
     with queue_lock(QUEUE):
         records = load_queue(QUEUE)
@@ -920,6 +1041,29 @@ def main(argv=None) -> int:
     d.add_argument("--draft", action="append", default=[],
                    help="edit_approve ke naye bubbles; repeat karo")
     d.set_defaults(fn=cmd_decision)
+
+    lo = sub.add_parser("live-on",
+                        help="live handling window on karo (zero debounce + foran seen)")
+    lo.add_argument("--chat", required=True)
+    lo.add_argument("--minutes", type=float, default=30)
+    lo.add_argument("--note", default="",
+                    help="window ki hidayat (masalan lehja), agent ko alert mein milti hai")
+    lo.set_defaults(fn=cmd_live_on)
+
+    lf = sub.add_parser("live-off", help="live handling window band karo")
+    lf.set_defaults(fn=cmd_live_off)
+
+    ls = sub.add_parser("live-status", help="live window ki halat dekho")
+    ls.set_defaults(fn=cmd_live_status)
+
+    lr = sub.add_parser("live-reply",
+                        help="live window mein direct fast reply (typing 3-4s)")
+    lr.add_argument("--chat", required=True)
+    lr.add_argument("--draft", action="append", required=True)
+    lr.add_argument("--msg-id", default="",
+                    help="aakhri incoming id (owner reply kar chuka ho to ruk jao)")
+    lr.add_argument("--dry-run", action="store_true")
+    lr.set_defaults(fn=cmd_live_reply)
 
     ex = sub.add_parser("expire", help="stale pending/approved drafts expire karo")
     ex.set_defaults(fn=cmd_expire)

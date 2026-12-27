@@ -209,3 +209,14 @@ duplicate/hash, dashboard decision approve/strict/verify, repeat
 decision conflict, revision mismatch, edit_approve, stale
 own-reply/newer-incoming, pipeline failure). Koi asal WhatsApp
 message nahi jata.
+
+## Live handling window (2026-12-28)
+
+`live-on --chat X --minutes N [--note "..."]` / `live-status` /
+`live-off` / `live-reply --chat X --draft "..." --msg-id <id>`.
+Window hi owner ki authorisation hai: draft/approval nahi, fast
+pipeline (seen-pause 0, typing 3-4s, strict seen/typing phir bhi).
+Window na ho, expire ho, chat match na kare, ya owner khud us
+incoming ke baad reply kar chuka ho to live-reply kuch nahi bhejta.
+Window file `live-window.json` (0600) mein sirf chat naam + hash +
+expiry + note hai. Listener side ki detail whatsapp-alert README mein.

@@ -47,7 +47,8 @@ class ApprovalQueueTest(unittest.TestCase):
         self.env = {**os.environ,
                     "WACLI_APPROVAL_QUEUE": str(self.queue),
                     "WACLI_TIERS_FILE": str(self.tiers),
-                    "WACLI_DB": str(root / "nope.db")}
+                    "WACLI_DB": str(root / "nope.db"),
+                    "WACLI_LIVE_WINDOW_FILE": str(root / "live-window.json")}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -377,6 +378,61 @@ class DecisionTest(unittest.TestCase):
         res = self.decide()
         self.assertEqual(res["status"], "conflict")
 
+
+
+class LiveWindowTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.live = root / "live-window.json"
+        self.env = {**os.environ,
+                    "WACLI_APPROVAL_QUEUE": str(root / "q.jsonl"),
+                    "WACLI_TIERS_FILE": str(root / "tiers.json"),
+                    "WACLI_DB": str(root / "nope.db"),
+                    "WACLI_LIVE_WINDOW_FILE": str(self.live)}
+        (root / "tiers.json").write_text(json.dumps(TIERS))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *argv, expect=0):
+        proc = subprocess.run([sys.executable, str(HELPER), *argv],
+                              capture_output=True, text=True, env=self.env)
+        self.assertEqual(proc.returncode, expect,
+                         f"{argv}\n{proc.stdout}\n{proc.stderr}")
+        return proc
+
+    def test_live_status_off_and_reply_refused_without_window(self):
+        out = json.loads(self.run_cli("live-status").stdout)
+        self.assertFalse(out["live"])
+        self.run_cli("live-reply", "--chat", "Ali", "--draft", "hi",
+                     expect=1)
+
+    def test_live_expired_window_cleaned(self):
+        self.live.write_text(json.dumps(
+            {"chat_name": "Ali", "chat_hash": "abc",
+             "expires_at": int(time.time()) - 10}))
+        out = json.loads(self.run_cli("live-status").stdout)
+        self.assertFalse(out["live"])
+        self.assertFalse(self.live.exists())
+
+    def test_fast_pipeline_argv(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("aq", HELPER)
+        aq = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(aq)
+        seen = {}
+        def runner(argv):
+            seen["argv"] = argv
+            return 0, "{}", ""
+        ok, _ = aq.run_pipeline({"draft_bubbles": ["Hmm"]}, "10000000000",
+                                False, runner=runner, fast=True)
+        self.assertTrue(ok)
+        argv = seen["argv"]
+        self.assertIn("--strict", argv)
+        self.assertEqual(argv[argv.index("--min-typing") + 1], "3")
+        self.assertEqual(argv[argv.index("--max-typing") + 1], "4")
+        self.assertEqual(argv[argv.index("--seen-pause") + 1], "0")
 
 if __name__ == "__main__":
     unittest.main()

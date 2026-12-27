@@ -47,7 +47,12 @@ for line in data[:last_nl + 1].decode("utf-8", "replace").splitlines() if last_n
                    "reasons": a.get("reasons", []),
                    "mention": a.get("mention", False),
                    "quote_reply": a.get("quote_reply", False),
-                   "alert_text": a.get("alert_text")})
+                   "alert_text": a.get("alert_text"),
+                   "msg_id": a.get("msg_id"),
+                   "incoming_ts": a.get("incoming_ts") or a.get("ts"),
+                   "live": a.get("live", False),
+                   "live_note": a.get("live_note"),
+                   "seen_receipts": a.get("seen_receipts")})
 if not dry:
     os.makedirs(os.path.dirname(offset_file), exist_ok=True)
     # Queue truncate kar do taake previews plaintext pari na rahein,

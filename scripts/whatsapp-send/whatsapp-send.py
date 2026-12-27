@@ -79,6 +79,7 @@ class StepResult:
     ok: bool
     detail: str = ""
     message_id: str = ""
+    latency_ms: int = 0
 
 
 @dataclass
@@ -122,11 +123,13 @@ class Pipeline:
             res = StepResult(step, True, "dry-run")
             self.results.append(res)
             return res
+        t0 = time.time()
         if self.runner is not None:
             rc, stdout, stderr = self.runner(argv)
         else:
             proc = subprocess.run(argv, capture_output=True, text=True)
             rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        latency_ms = int((time.time() - t0) * 1000)
         msg_id = ""
         if rc == 0 and stdout.strip():
             try:
@@ -135,7 +138,7 @@ class Pipeline:
                 pass
         detail = (stderr or stdout or "").strip().splitlines()
         res = StepResult(step, rc == 0,
-                         detail[-1] if detail else "", msg_id)
+                         detail[-1] if detail else "", msg_id, latency_ms)
         self.results.append(res)
         if not res.ok:
             self._log(f"warning: {step} fail hua: {res.detail}")
@@ -262,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({
             "ok": ok, "dry_run": args.dry_run, "bubbles": len(bubbles),
             "steps": [{"step": r.step, "ok": r.ok,
+                       "latency_ms": r.latency_ms,
                        **({"id": r.message_id} if r.message_id else {})}
                       for r in pipe.results],
         }))

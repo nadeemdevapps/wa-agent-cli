@@ -35,6 +35,8 @@ class ListenerTest(unittest.TestCase):
         listener.QUEUE = os.path.join(d, "alerts", "queue.jsonl")
         listener.STATE = os.path.join(d, "alerts", "listener-state.json")
         listener.LOG = os.path.join(d, "logs", "listener.log")
+        listener.LIVE_FILE = os.path.join(d, "live-window.json")
+        listener._live_cache.update(mtime=None, data=None)
         listener._reset_own_cache()
         self.conn = sqlite3.connect(listener.DB)
         self.conn.executescript("""
@@ -183,6 +185,54 @@ class ListenerTest(unittest.TestCase):
         self.add(text="@15550000001 mention", mentions=[OWN_PN])
         self.assertEqual(self.scan_flush(), 1)
         self.assertTrue(self.queue()[0]["mention"])
+
+    # --- live handling window (2026-12-28) ---
+
+    def write_live(self, chat=OTHER, expires=NOW + 1800, note="halka naraz"):
+        with open(listener.LIVE_FILE, "w") as f:
+            json.dump({"chat_name": "Ali",
+                       "chat_hash": listener.chat_key(chat),
+                       "started_at": int(NOW), "expires_at": int(expires),
+                       "note": note}, f)
+        listener._live_cache.update(mtime=None, data=None)
+
+    def test_live_window_zero_debounce_and_seen_immediate(self):
+        self.write_live()
+        self.add(chat=OTHER, chat_name="Ali", text="live hello")
+        seen_calls = []
+        def fake_seen(argv):
+            seen_calls.append(argv)
+            return 0, json.dumps({"receipts": 1}), ""
+        listener.scan(self.conn, self.state, now=NOW)
+        # Deadline = now: debounce ka wait bilkul nahi.
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW, seen_runner=fake_seen), 1)
+        (a,) = self.queue()
+        self.assertTrue(a["live"])
+        self.assertEqual(a["live_note"], "halka naraz")
+        self.assertEqual(a["seen_receipts"], 1)
+        self.assertIsNotNone(a["seen_latency_ms"])
+        self.assertEqual(len(seen_calls), 1)
+        self.assertIn("--through-message-id", seen_calls[0])
+        self.assertNotIn(OTHER, json.dumps(a))  # JID queue mein nahi
+
+    def test_live_window_expired_normal_debounce(self):
+        self.write_live(expires=NOW - 10)
+        self.add(chat=OTHER, chat_name="Ali", text="purana window")
+        listener.scan(self.conn, self.state, now=NOW)
+        self.assertEqual(listener.flush_due(self.conn, self.state,
+                                            now=NOW), 0)
+        self.assertEqual(listener.flush_due(self.conn, self.state,
+                                            now=NOW + 46), 1)
+        self.assertFalse(self.queue()[0]["live"])
+
+    def test_live_window_other_chat_unaffected(self):
+        self.write_live(chat=OTHER)
+        self.add(chat=GROUP, chat_name="Test Group", text="@x mention",
+                 mentions=[OWN_PN])
+        listener.scan(self.conn, self.state, now=NOW)
+        self.assertEqual(listener.flush_due(self.conn, self.state,
+                                            now=NOW), 0)
 
     # --- session band / revoke ---
 

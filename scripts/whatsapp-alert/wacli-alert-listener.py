@@ -38,12 +38,26 @@ hatte hi dedupe reset ho jata hai taake agli dafa phir alert aye.
 
 Rules: alert only, kisi ko auto-reply NAHI (Close Contact ko bhi nahi), chat
 seen nahi hoti. Newsletters/bot/status ignore.
+
+Live handling window (2026-12-28, owner approved fix): jab owner kisi
+chat ke liye handling window de (`approval_queue.py live-on --chat X
+--minutes N`), to `live-window.json` (0600, sirf chat naam + hash +
+expiry + note; number/JID kabhi nahi) mein entry banti hai. Us chat ke
+incoming par debounce ZERO hai: message DB mein aate hi listener usi
+scan mein seen (mark-read --receipts --through-message-id) bhej kar
+alert queue mein daal deta hai (`live: true`). Wajah: Muse hook ka
+minimum poll 5s hai, agent wake us se tez ho hi nahi sakta — seen is
+liye listener khud karta hai taake seen <2s mein ho, aur agent reply
+fast pipeline (typing 3-4s) se total 10-15s ke andar de. Window expiry
+par khud khatam; aam chats ka 45/15s debounce waisa hi rehta hai.
+Live chat mein owner khud reply kar de to alert phir bhi cancel.
 """
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -63,6 +77,10 @@ MAX_AGE_SECS = int(os.environ.get("WACLI_ALERT_MAX_AGE_HOURS", "12")) * 3600
 DEBOUNCE_SECS = float(os.environ.get("WACLI_ALERT_DEBOUNCE_SECS", "45"))
 IMPORTANT_DEBOUNCE_SECS = float(os.environ.get("WACLI_ALERT_IMPORTANT_DEBOUNCE_SECS", "15"))
 MAX_DEBOUNCE_SECS = float(os.environ.get("WACLI_ALERT_MAX_DEBOUNCE_SECS", "120"))
+LIVE_FILE = os.environ.get("WACLI_LIVE_WINDOW_FILE",
+                           os.path.join(BASE, "live-window.json"))
+WACLI_BIN = os.environ.get("WACLI_BIN",
+                           os.path.join(BASE, "wacli-call-test"))
 IMPORTANT_NAMES = [s.strip() for s in
                    os.environ.get("WACLI_ALERT_IMPORTANT_NAMES", "🫠,Close Contact").split(",")
                    if s.strip()]
@@ -79,6 +97,64 @@ def log(msg):
 
 def chat_key(jid):
     return hashlib.sha256(jid.encode()).hexdigest()[:16]
+
+
+_live_cache = {"mtime": None, "data": None}
+
+
+def load_live_window(now=None):
+    """Active live handling window ya None. File har scan stat hoti hai
+    (mtime cache), expiry guzar jaye to window khatam samjho — file
+    saaf karna CLI ka kaam hai, listener sirf ignore karta hai."""
+    now = time.time() if now is None else now
+    try:
+        mtime = os.stat(LIVE_FILE).st_mtime_ns
+    except OSError:
+        _live_cache.update(mtime=None, data=None)
+        return None
+    if _live_cache["mtime"] != mtime:
+        try:
+            with open(LIVE_FILE) as f:
+                _live_cache["data"] = json.load(f)
+        except (OSError, ValueError):
+            _live_cache["data"] = None
+        _live_cache["mtime"] = mtime
+    data = _live_cache["data"]
+    if not isinstance(data, dict) or not data.get("chat_hash"):
+        return None
+    if float(data.get("expires_at") or 0) <= now:
+        return None
+    return data
+
+
+def mark_seen_live(jid, msg_id, runner=None):
+    """Live window mein seen foran: exact incoming tak read receipts.
+    JID sirf argv/memory mein hai, log/queue mein kabhi nahi.
+    Return (receipts_count ya None, latency_ms). receipts=0 ka matlab
+    aam tor par ye hai ke chat pehle se read thi (phone par seen ho
+    chuka tha ya unread_count pehle hi 0 tha) — sender ko blue ticks
+    pehle hi mil chuke hote hain, ye failure nahi hai."""
+    argv = [WACLI_BIN, "chats", "mark-read", "--chat", jid,
+            "--receipts", "--json"]
+    if msg_id:
+        argv += ["--through-message-id", msg_id]
+    t0 = time.time()
+    try:
+        if runner is not None:
+            rc, out, _err = runner(argv)
+        else:
+            proc = subprocess.run(argv, capture_output=True, text=True,
+                                  timeout=8)
+            rc, out = proc.returncode, proc.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None, int((time.time() - t0) * 1000)
+    latency = int((time.time() - t0) * 1000)
+    if rc != 0:
+        return None, latency
+    try:
+        return int(json.loads(out).get("receipts", 0)), latency
+    except (ValueError, AttributeError, TypeError):
+        return None, latency
 
 
 def load_state(conn):
@@ -378,7 +454,11 @@ def scan(conn, state, now=None):
         if sum(ch.isdigit() for ch in sender) >= 7:
             sender = "Unknown"  # unsaved contact ka number naam ki jagah aa sakta hai
         important = is_important(sender, row["chat_name"])
-        wait = IMPORTANT_DEBOUNCE_SECS if important else DEBOUNCE_SECS
+        live = load_live_window(now)
+        is_live = bool(live and live.get("chat_hash") == key
+                       and not is_group)
+        wait = 0.0 if is_live else (
+            IMPORTANT_DEBOUNCE_SECS if important else DEBOUNCE_SECS)
         p = pending.get(key)
         if p is None:
             p = {"sender": sender,
@@ -387,7 +467,8 @@ def scan(conn, state, now=None):
                  "previews": [], "quoted": None, "msg_ids": [], "count": 0,
                  "first_rowid": row["rowid"], "last_rowid": row["rowid"],
                  "first_seen_wall": now, "ts": row["ts"],
-                 "important": important, "deadline": now + wait}
+                 "important": important, "live": is_live,
+                 "deadline": now + wait}
             pending[key] = p
         p["sender"] = sender
         p["reasons"] = sorted(set(p.get("reasons", [])) | set(reasons))
@@ -397,6 +478,7 @@ def scan(conn, state, now=None):
         p["count"] += 1
         p["last_rowid"] = row["rowid"]
         p["ts"] = row["ts"]
+        p["live"] = bool(p.get("live") or is_live)
         # Timer reset, lekin pehle message se max cap.
         p["deadline"] = min(now + wait, p["first_seen_wall"] + MAX_DEBOUNCE_SECS)
         changed += 1
@@ -415,7 +497,7 @@ def resolve_jid(conn, key):
     return None
 
 
-def flush_due(conn, state, now=None):
+def flush_due(conn, state, now=None, seen_runner=None):
     """Deadline guzre pending batches final check ke baad queue mein daalo."""
     now = time.time() if now is None else now
     pending = state.get("pending", {})
@@ -453,7 +535,18 @@ def flush_due(conn, state, now=None):
         seen = bool(chat and ((chat[1] or 0) >= p["last_rowid"]
                               or (p["ts"] and (chat[3] or 0) >= p["ts"]
                                   and (chat[0] or 0) == 0)))
-        if seen:
+        live = bool(p.get("live")) and bool(load_live_window(now))
+        seen_receipts = seen_latency_ms = None
+        if live and jid:
+            # Live window: seen listener khud foran bhejta hai (hook ka
+            # 5s poll agent ko is se tez jaga hi nahi sakta). Seen-cancel
+            # yahan nahi lagta — seen hamari apni karwai hai.
+            seen_receipts, seen_latency_ms = mark_seen_live(
+                jid, p["msg_ids"][-1] if p["msg_ids"] else None,
+                runner=seen_runner)
+            log(f"live seen receipts={seen_receipts} "
+                f"latency_ms={seen_latency_ms}")
+        elif seen:
             # owner ne window ke andar parh liya: alert bilkul cancel.
             log(f"alert cancel (seen ho gaya): {p['sender']}")
             continue
@@ -473,6 +566,12 @@ def flush_due(conn, state, now=None):
             "mention": "mention" in reasons,
             "quote_reply": "quote_reply" in reasons,
             "msg_id": p["msg_ids"][-1] if p["msg_ids"] else None,
+            "live": live,
+            "live_note": (load_live_window(now) or {}).get("note")
+                         if live else None,
+            "seen_receipts": seen_receipts,
+            "seen_latency_ms": seen_latency_ms,
+            "incoming_ts": p["ts"],
         })
     if alerts:
         os.makedirs(os.path.dirname(QUEUE), exist_ok=True)
