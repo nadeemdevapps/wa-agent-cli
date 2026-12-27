@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/openclaw/wacli/internal/app"
@@ -217,16 +218,49 @@ type userInfoResolver interface {
 	GetUserInfo(ctx context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error)
 }
 
+// Warmup is two network round-trips (registration lookup + user info).
+// Measured on the live daemon each presence/send step took 0.5-1.2s,
+// almost all of it here, so a live reply paid it 3-4 times per turn
+// (typing, send, paused). The sync daemon is long-lived, so cache the
+// resolved JID per recipient for a while; a fresh lookup still happens
+// after the TTL, and failures are never cached so the next send retries.
+const warmupCacheTTL = 15 * time.Minute
+
+type warmupCacheEntry struct {
+	resolved types.JID
+	at       time.Time
+}
+
+var warmupCache = struct {
+	sync.Mutex
+	entries map[string]warmupCacheEntry
+}{entries: map[string]warmupCacheEntry{}}
+
+func resetWarmupCache() {
+	warmupCache.Lock()
+	defer warmupCache.Unlock()
+	warmupCache.entries = map[string]warmupCacheEntry{}
+}
+
 // A missing privacy token can drop a send even after a successful response.
 // Resolve the registered number and prime user info, keeping lookup failures nonfatal.
 func warmupRecipient(ctx context.Context, wa userInfoResolver, jid types.JID, stderr io.Writer) types.JID {
 	if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer {
 		return jid
 	}
+	key := jid.String()
+	warmupCache.Lock()
+	if e, ok := warmupCache.entries[key]; ok && time.Since(e.at) < warmupCacheTTL {
+		warmupCache.Unlock()
+		return e.resolved
+	}
+	warmupCache.Unlock()
+	failed := false
 	if jid.Server == types.DefaultUserServer {
 		if resolver, ok := wa.(registrationChecker); ok {
 			registrations, regErr := resolver.IsOnWhatsApp(ctx, []string{"+" + jid.User})
 			if regErr != nil {
+				failed = true
 				fmt.Fprintf(stderr, "warn: send registration warmup for %s failed (send will proceed): %v\n", jid, regErr)
 			} else if len(registrations) > 0 && registrations[0].IsIn && !registrations[0].JID.IsEmpty() {
 				jid = registrations[0].JID.ToNonAD()
@@ -235,7 +269,13 @@ func warmupRecipient(ctx context.Context, wa userInfoResolver, jid types.JID, st
 	}
 	_, err := wa.GetUserInfo(ctx, []types.JID{jid})
 	if err != nil {
+		failed = true
 		fmt.Fprintf(stderr, "warn: send warmup for %s failed (send will proceed): %v\n", jid, err)
+	}
+	if !failed {
+		warmupCache.Lock()
+		warmupCache.entries[key] = warmupCacheEntry{resolved: jid, at: time.Now()}
+		warmupCache.Unlock()
 	}
 	return jid
 }

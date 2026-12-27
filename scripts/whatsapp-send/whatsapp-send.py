@@ -192,6 +192,11 @@ class Pipeline:
     min_typing_next: float | None = None
     max_typing_next: float | None = None
     paused_last_only: bool = False
+    # Live: paused indicator message ke BAAD jata hai, us ka intezar
+    # pipeline ko ~0.5s rokta hai jab ke message ja chuka hota hai.
+    # Nonblocking = detached bhej do, wait na karo (indicator waisay
+    # bhi khud expire ho jata hai agar ye fail ho jaye).
+    paused_nonblocking: bool = False
     post_send_wait: str = ""  # live: "0" (daemon connection zinda hai)
     reply_to: str = ""
     reply_to_sender: str = ""
@@ -245,6 +250,19 @@ class Pipeline:
         return self._run(f"presence-{state}",
                          ["presence", state, "--to", self.presence_to, "--json"])
 
+    def _presence_detached(self, state: str) -> StepResult:
+        argv = [self.wacli, *self.global_flags, "presence", state,
+                "--to", self.presence_to, "--json"]
+        try:
+            subprocess.Popen(argv, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            res = StepResult(f"presence-{state}", True, "detached", "", 0)
+        except OSError as e:
+            res = StepResult(f"presence-{state}", False, str(e), "", 0)
+        self.results.append(res)
+        return res
+
     def _wait_typing(self, secs: float) -> None:
         """Typing duration wait karo; lamba ho to indicator refresh karo."""
         remaining = secs
@@ -293,7 +311,11 @@ class Pipeline:
             # sirf aakhri bubble par (fail par hamesha).
             if not self.paused_last_only or i == len(bubbles) - 1 \
                     or not sent.ok:
-                self._presence("paused")
+                if self.paused_nonblocking and sent.ok \
+                        and not self.dry_run and self.runner is None:
+                    self._presence_detached("paused")
+                else:
+                    self._presence("paused")
             if not sent.ok:
                 self._log(f"send fail bubble {i + 1}/{len(bubbles)} par; "
                           "baaki bubbles nahi bheje")
@@ -335,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="doosre bubble se typing cap (live adaptive)")
     p.add_argument("--paused-last-only", action="store_true",
                    help="paused sirf aakhri bubble ke baad (live mode)")
+    p.add_argument("--paused-nonblocking", action="store_true",
+                   help="paused detached bhejo, intezar na karo (live)")
     p.add_argument("--post-send-wait", default="",
                    help="wacli send post-send-wait passthrough (live: 0)")
     p.add_argument("--strict", action="store_true",
@@ -394,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
         min_typing_next=args.min_typing_next,
         max_typing_next=args.max_typing_next,
         paused_last_only=args.paused_last_only,
+        paused_nonblocking=args.paused_nonblocking,
         post_send_wait=args.post_send_wait,
         reply_to=args.reply_to, reply_to_sender=args.reply_to_sender,
         rng=random.Random(args.seed),

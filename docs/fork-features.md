@@ -222,7 +222,13 @@ scripts/whatsapp-send/whatsapp-send.py --to 1234567890 \
   phir bhi jata hai (`--strict` par send se pehle ruk jata hai); send fail
   ho to paused bhej kar ruk jata hai, baaki bubbles nahi jate.
 - Teeno commands sync daemon ko delegate hote hain, daemon band nahi karna
-  parta. Daemon `--presence-mode quiet` mein hai (online nahi dikhta);
+  parta. Latency (2026-12-28): daemon recipient warmup (registration +
+  user-info, 2 network round-trip) har presence/send par karta tha —
+  har step 0.5-1.2s. Ab warmup 15 minute cache hota hai (failures cache
+  nahi hotay), presence send-queue bypass karti hai, aur live pipeline
+  mein paused `--paused-nonblocking` se detached jata hai. Own Secondary par
+  continuous 1 bubble pipeline 3.79s -> 0.97s, 2 bubbles 6.0s -> 1.82s.
+  Daemon `--presence-mode quiet` mein hai (online nahi dikhta);
   typing delegation code mein block nahi, lekin recipient ko typing dikhna
   pehle asal reply par live confirm hoga. Group JID par typing try hota
   hai, live verify nahi hua.

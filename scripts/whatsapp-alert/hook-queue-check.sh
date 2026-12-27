@@ -21,6 +21,14 @@
 # - Corrupt complete line consume hoti hai lekin corrupt_lines count
 #   ke saath wake hota hai; partial line (newline nahi) agli poll ke
 #   liye rehti hai.
+# - Long-poll wait (2026-12-28 latency fix): hook poll interval ki
+#   system hadd 5s hai, jis se wake ausatan 2.5s late hota tha. Alert
+#   na ho to script queue file ke badalne ka intezar karta hai
+#   (inotify ho to wo, warna 0.2s stat loop) WACLI_HOOK_WAIT_SECS tak
+#   (default 240, script timeout 600 ke andar), phir dobara parh kar
+#   foran wake karta hai. Dry-run mein wait nahi hota. Silent ke baad
+#   agli poll tak 5s ka gap phir bhi rehta hai — coverage ~98% hai,
+#   100% ka daawa nahi.
 set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 
@@ -38,10 +46,35 @@ if ! flock -n 9; then
   exit 0
 fi
 
-if [ ! -f "$QUEUE" ]; then
-  silent "queue file nahi hai, koi naya message nahi" '{}'
-  exit 0
+WAIT_SECS="${WACLI_HOOK_WAIT_SECS:-240}"
+if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then
+  WAIT_SECS=0
 fi
+
+queue_stamp() {
+  stat -c '%i:%s:%Y' "$QUEUE" 2>/dev/null || echo "missing"
+}
+
+# Queue badalne tak ruko, zyada se zyada $1 seconds. Badal jaye to 0,
+# waqt khatam ho to 1. inotifywait ho to event par jaago, warna
+# 0.2s par stamp check karo (CPU na honay ke barabar hai).
+wait_queue_change() {
+  local budget="$1" before deadline now
+  before="$(queue_stamp)"
+  deadline=$(( $(date +%s) + budget ))
+  while :; do
+    now=$(date +%s)
+    [ "$now" -ge "$deadline" ] && return 1
+    if command -v inotifywait >/dev/null 2>&1 && [ -f "$QUEUE" ]; then
+      local remain=$(( deadline - now ))
+      inotifywait -q -t "$remain" -e modify,move_self,delete_self \
+        "$QUEUE" >/dev/null 2>&1 || true
+    else
+      sleep 0.2
+    fi
+    [ "$(queue_stamp)" != "$before" ] && return 0
+  done
+}
 
 # Embedded python: phase=read (decision + pending likho, consume nahi)
 # ya phase=ack (wake kamyab honay ke baad consumed hissa hatao).
@@ -239,7 +272,23 @@ print(json.dumps(decision))
 PY
 }
 
-run_phase read > "$DECISION_FILE"
+# Pehle parho; alert na ho to long-poll wait kar ke dobara parho,
+# taake naya alert aate hi wake ho, agli 5s poll ka intezar na ho.
+wait_deadline=$(( $(date +%s) + WAIT_SECS ))
+while :; do
+  if [ -f "$QUEUE" ]; then
+    run_phase read > "$DECISION_FILE"
+    if [ "$(jq -r '.wake_needed' "$DECISION_FILE")" = "true" ]; then
+      break
+    fi
+  fi
+  remaining=$(( wait_deadline - $(date +%s) ))
+  if [ "$remaining" -le 0 ]; then
+    silent "koi naya WhatsApp message nahi" '{}'
+    exit 0
+  fi
+  wait_queue_change "$remaining" || true
+done
 
 if [ "$(jq -r '.wake_needed' "$DECISION_FILE")" = "true" ]; then
   if wake "$(jq -r '.wake_text' "$DECISION_FILE")" "$(cat "$DECISION_FILE")"; then

@@ -234,22 +234,25 @@ CLI approve/send par bhi dashboard jaisi thread-freshness hai.
 
 Adaptive delay (owner ki rule, target hai guarantee nahi):
 conversation start par total 15s tak theek aur mumkin hai;
-continuous conversation ka target total 3-6s hai — lekin asal
-hisaab ye hai ke reply pipeline akeli ~5.1s hai, aur hook wake
-0-5s (ausatan 2.5s) + agent ka waqt mila kar end-to-end aksar
-3-6s se upar jata hai. 3-6s ko daawa/waada kabhi mat karo. System
-khud pehchanta hai: incoming se pehle aakhri reply
-`LIVE_CONTINUOUS_WINDOW_SECS` (default 600) ke andar ho to
-continuous. Typing profile: start 1.6-2.6s (baad walay bubbles
-1.0-1.6s), continuous 0.7-1.2s (baad walay 0.4-0.7s), bubble-gap
-0.25/0.15s, paused sirf aakhri bubble ke baad, send
-`--post-send-wait 0` (daemon connection zinda hai; default 2s per
-bubble latency thi). **Seen asal faida hai:** listener agent wake
-ka intezar kiye baghair seen bhejta hai — production median
-~174ms, range 163-471ms; ~1ms wala number sirf pehle-se-read case
-hai jahan seen bhejna hi nahi para, asal seen latency nahi.
-Own Secondary test 2026-12-28: continuous 2 bubbles pipeline 5.1s, start
-1 bubble 4.0s (pehle: 1 bubble 7.2s, 2 bubbles 9.8s verify samet).
+continuous conversation ka target total 3-6s hai. 2026-12-28
+latency fix: daemon recipient warmup (2 network round-trip, har
+presence/send step 0.5-1.2s) ab 15 minute cache hota hai, presence
+send-queue bypass karti hai, paused nonblocking, verify poll 0.1s,
+hook script queue change ka long-poll intezar karta hai (poll
+interval ki system hadd 5s hai; silent ke baad 5s gap phir bhi
+reh sakta hai, coverage ~98%). Agent ka sochne ka waqt code se
+kam nahi hota — 3-6s daawa/waada mat karo. System khud pehchanta
+hai: incoming se pehle aakhri reply `LIVE_CONTINUOUS_WINDOW_SECS`
+(default 600) ke andar ho to continuous. Typing profile: start
+1.4-2.2s (baad walay bubbles 0.8-1.3s), continuous 0.45-0.8s
+(baad walay 0.25-0.45s), bubble-gap 0.2/0.08s, paused sirf aakhri
+bubble ke baad nonblocking, send `--post-send-wait 0`. **Seen
+asal faida hai:** listener agent wake ka intezar kiye baghair seen
+bhejta hai — production median ~174ms, range 163-471ms; ~1ms wala
+number sirf pehle-se-read case hai jahan seen bhejna hi nahi para,
+asal seen latency nahi. Own Secondary test 2026-12-28 latency fix ke baad:
+continuous 1 bubble 0.97s, 2 bubbles 1.82s, start 1 bubble 2.46s
+(pehle 3.79s / 6.0s / 4.12s).
 
 Dashboard-excluded chat (tiers `dashboard_excluded: true`, Close Contact)
 dashboard snapshot/counts/pending aur dashboard decision mein kabhi

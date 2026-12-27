@@ -192,6 +192,7 @@ func (m *mockUserInfoClient) IsOnWhatsApp(ctx context.Context, phones []string) 
 }
 
 func TestWarmupRecipientSkipNonUserServer(t *testing.T) {
+	resetWarmupCache()
 	called := false
 	mock := &mockUserInfoClient{
 		getUserInfo: func(ctx context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error) {
@@ -215,6 +216,7 @@ func TestWarmupRecipientSkipNonUserServer(t *testing.T) {
 }
 
 func TestWarmupRecipientCallsGetUserInfoForUserServer(t *testing.T) {
+	resetWarmupCache()
 	called := false
 	mock := &mockUserInfoClient{
 		getUserInfo: func(ctx context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error) {
@@ -244,6 +246,7 @@ func TestWarmupRecipientCallsGetUserInfoForUserServer(t *testing.T) {
 }
 
 func TestWarmupRecipientCanonicalizesRegisteredPhone(t *testing.T) {
+	resetWarmupCache()
 	input := types.NewJID("15559991234567", types.DefaultUserServer)
 	canonical := types.NewJID("15551234567", types.DefaultUserServer)
 	mock := &mockUserInfoClient{
@@ -275,6 +278,7 @@ func TestWarmupRecipientCanonicalizesRegisteredPhone(t *testing.T) {
 }
 
 func TestWarmupRecipientKeepsOriginalOnRegistrationError(t *testing.T) {
+	resetWarmupCache()
 	input := types.NewJID("15559991234567", types.DefaultUserServer)
 	mock := &mockUserInfoClient{
 		isOnWhatsApp: func(ctx context.Context, phones []string) ([]types.IsOnWhatsAppResponse, error) {
@@ -299,6 +303,7 @@ func TestWarmupRecipientKeepsOriginalOnRegistrationError(t *testing.T) {
 }
 
 func TestWarmupRecipientLogsErrorToStderr(t *testing.T) {
+	resetWarmupCache()
 	mock := &mockUserInfoClient{
 		getUserInfo: func(ctx context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error) {
 			return nil, errors.New("simulated failure")
@@ -316,6 +321,41 @@ func TestWarmupRecipientLogsErrorToStderr(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "warn: send warmup for") {
 		t.Fatalf("expected warning in stderr, got: %q", stderr.String())
+	}
+}
+
+func TestWarmupRecipientCachesWithinTTL(t *testing.T) {
+	resetWarmupCache()
+	defer resetWarmupCache()
+	calls := 0
+	mock := &mockUserInfoClient{
+		getUserInfo: func(ctx context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error) {
+			calls++
+			return nil, nil
+		},
+	}
+	var stderr bytes.Buffer
+	userJID := types.NewJID("15557654321", types.DefaultUserServer)
+	for i := 0; i < 3; i++ {
+		if got := warmupRecipient(context.Background(), mock, userJID, &stderr); got != userJID {
+			t.Fatalf("warmupRecipient returned %s, want %s", got, userJID)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("GetUserInfo called %d times, want 1 (cached)", calls)
+	}
+	// A failed warmup is not cached: the next send must retry.
+	resetWarmupCache()
+	failMock := &mockUserInfoClient{
+		getUserInfo: func(ctx context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error) {
+			calls++
+			return nil, errors.New("simulated failure")
+		},
+	}
+	warmupRecipient(context.Background(), failMock, userJID, &stderr)
+	warmupRecipient(context.Background(), failMock, userJID, &stderr)
+	if calls != 3 {
+		t.Fatalf("GetUserInfo called %d times total, want 3 (failures not cached)", calls)
 	}
 }
 

@@ -70,9 +70,9 @@ kahe to `live-mode observe`. Reply mode mein agent
 `live-reply --chat X --draft "..." --msg-id <id>` se jawab deta
 hai — msg-id lazmi, stale/duplicate par fail-closed, draft/approval
 nahi kyunke window hi authorisation hai. Adaptive delay: conversation
-start par typing 1.6-2.6s (total ~15s tak), continuous conversation
+start par typing 1.4-2.2s (total ~15s tak), continuous conversation
 (aakhri exchange LIVE_CONTINUOUS_WINDOW_SECS=600 ke andar) mein typing
-0.7-1.2s pehla bubble, baad walay aur kam (total 3-6s target).
+0.45-0.8s pehla bubble, baad walay aur kam (total 3-6s target).
 `live-off` / expiry par sab purani halat par wapas. Window file
 live-window.json (0600) mein sirf chat naam + hash + expiry + note hai.
 Observe guard HAR send raaste par hai (live-reply, CLI approve/send
@@ -161,8 +161,12 @@ LIVE_CONTINUOUS_WINDOW_SECS = int(os.environ.get(
 LIVE_PROFILES = {
     # mode: (min_typing, max_typing, chars_per_sec, bubble_gap,
     #        min_typing_next, max_typing_next)
-    "start": (1.6, 2.6, 45, 0.25, 1.0, 1.6),
-    "continuous": (0.7, 1.2, 70, 0.15, 0.4, 0.7),
+    "start": (1.4, 2.2, 55, 0.2, 0.8, 1.3),
+    # Continuous: owner ke apne bubble gaps median ~0s (ts resolution)
+    # aur active reply median ~7s hai jis mein parhna/sochna shamil hai;
+    # typing indicator wala hissa chhota rakho taake robotic na lage
+    # lekin delay feel na ho (2026-12-28 shikayat).
+    "continuous": (0.45, 0.8, 90, 0.08, 0.25, 0.45),
 }
 LIVE_SENT_LOG = Path(os.environ.get(
     "WACLI_LIVE_SENT_LOG", str(LIVE_FILE.parent / "live-sent-log.jsonl")))
@@ -453,8 +457,8 @@ def run_pipeline(rec: dict, recipient: str, dry_run: bool,
     if strict:
         argv.append("--strict")
     if fast:
-        # Live adaptive profile: start typing 1.6-2.6s, continuous
-        # 0.7-1.2s; baad walay bubbles aur kam. Paused sirf aakhri
+        # Live adaptive profile: start typing 1.4-2.2s, continuous
+        # 0.45-0.8s; baad walay bubbles aur kam. Paused sirf aakhri
         # bubble ke baad (har bubble par subprocess latency nahi).
         mode = fast if fast in LIVE_PROFILES else "start"
         mn, mx, cps, gap, mn2, mx2 = LIVE_PROFILES[mode]
@@ -463,7 +467,7 @@ def run_pipeline(rec: dict, recipient: str, dry_run: bool,
                  "--bubble-gap", str(gap),
                  "--min-typing-next", str(mn2),
                  "--max-typing-next", str(mx2),
-                 "--paused-last-only",
+                 "--paused-last-only", "--paused-nonblocking",
                  "--post-send-wait", "0"]
     for bubble in rec["draft_bubbles"]:
         argv += ["--message", bubble]
@@ -612,7 +616,8 @@ def verify_sent(recipient_jid: str, bubbles: list[str], since_ts: int,
             pass
         if time.time() >= deadline:
             return False
-        time.sleep(0.5)
+        time.sleep(0.1)  # verify poll tez: message ja chuka hota hai,
+        # ye sirf agent ko unblock karne ka waqt hai
 
 
 def validate_bubbles(bubbles) -> list[str] | None:

@@ -493,9 +493,10 @@ class LiveWindowTest(unittest.TestCase):
         self.assertTrue(ok)
         argv = seen["argv"]
         self.assertIn("--strict", argv)
-        self.assertEqual(argv[argv.index("--min-typing") + 1], "1.6")
-        self.assertEqual(argv[argv.index("--max-typing") + 1], "2.6")
+        self.assertEqual(argv[argv.index("--min-typing") + 1], "1.4")
+        self.assertEqual(argv[argv.index("--max-typing") + 1], "2.2")
         self.assertIn("--paused-last-only", argv)
+        self.assertIn("--paused-nonblocking", argv)
         self.assertEqual(argv[argv.index("--seen-pause") + 1], "0")
 
     # --- audit fixes 2026-12-28: guards/dedupe/fail-closed/adaptive ---

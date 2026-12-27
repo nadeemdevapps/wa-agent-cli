@@ -674,10 +674,13 @@ class HookQueueCheckTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_hook(self, **extra_env):
+        # Long-poll wait tests mein band (default 240s hai); wait wala
+        # raasta alag test mein chhoti value se check hota hai.
         env = dict(os.environ, HATCH_HOOK_RUNTIME=self.runtime,
                    HATCH_HOOK_STATE_DIR=self.state_dir,
                    WACLI_ALERT_QUEUE=self.queue, WAKE_LOG=self.log,
-                   **extra_env)
+                   WACLI_HOOK_WAIT_SECS="0")
+        env.update(extra_env)
         return subprocess.run(["bash", self.script], env=env,
                               capture_output=True, text=True, timeout=30)
 
@@ -704,6 +707,24 @@ class HookQueueCheckTest(unittest.TestCase):
              "seen_failed": False}
         a.update(kw)
         return a
+
+    def test_long_poll_wakes_on_append(self):
+        # Queue khaali ho to script wait karta hai; alert append hotay
+        # hi wake hona chahiye, wait khatam honay ka intezar nahi.
+        import threading
+        open(self.queue, "w").close()
+        t = threading.Timer(
+            1.0, lambda: self.write_alerts([self.alert(1)], mode="a"))
+        t.start()
+        try:
+            started = time.time()
+            r = self.run_hook(WACLI_HOOK_WAIT_SECS="20")
+            elapsed = time.time() - started
+        finally:
+            t.join()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.wake_count(), 1)
+        self.assertLess(elapsed, 10)
 
     def test_wake_fail_alert_not_consumed_then_ack(self):
         self.write_alerts([self.alert(1)])

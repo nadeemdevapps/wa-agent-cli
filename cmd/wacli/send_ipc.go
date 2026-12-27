@@ -392,10 +392,12 @@ func (srv *delegateServer) handleConn(ctx context.Context, conn net.Conn) {
 	}
 	if req.Kind == chatStateKind || req.Kind == contactsSaveKind ||
 		req.Kind == markReadKind || req.Kind == markReadReceiptsKind ||
-		req.Kind == markReadThroughKind {
+		req.Kind == markReadThroughKind || req.Kind == "presence" {
 		// The app-state coordinator owns these writes; recovery must not hold
 		// the message-send queue (#454). Read receipts likewise: a seen must
 		// leave immediately, never queue behind a send or its spacing.
+		// Typing/paused presence is the same: it is only an indicator, and
+		// queueing it behind a send makes the reply look late.
 		if requestCtx.Err() != nil {
 			_ = json.NewEncoder(conn).Encode(sendDelegateResponse{OK: false, Error: "request deadline passed before dispatch; it was not sent"})
 			return
