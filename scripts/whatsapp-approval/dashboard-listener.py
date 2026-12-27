@@ -17,6 +17,10 @@ Asal kaam `approval_queue.apply_decision` karta hai (revision guard,
 ek dafa consume, thread-freshness, strict seen->typing->send,
 thread verify). Approve/edit sends ek waqt mein ek hi chalte hain
 (send lock) taake pace insaani rahe; reject foran ho jata hai.
+Observe window wali chat par approve/edit `apply_decision` mein
+blocked hai (draft pending rehta hai); payload mein
+`force_observe_override` aa bhi jaye to listener usay kabhi forward
+nahi karta — force sirf CLI flag se, owner ke kehne par hai.
 
 Log: logs/dashboard-listener.log — sirf draft id, decision, status,
 latency. Message content, number, JID kabhi log nahi hota.
@@ -153,11 +157,14 @@ class Handler(BaseHTTPRequestHandler):
                                              "bheja gaya.",
                                   "draft_id": draft_id})
                 return
+            # force_observe_override payload se KABHI nahi liya jata:
+            # observe guard dashboard raaste par hamesha lagu hai.
             if decision in ("approve", "edit_approve"):
                 with _send_lock:  # ek waqt mein ek hi send
                     res = aq.apply_decision(
                         draft_id, revision, decision,
-                        bubbles=payload.get("bubbles"))
+                        bubbles=payload.get("bubbles"),
+                        force_observe_override=False)
             else:
                 res = aq.apply_decision(draft_id, revision, decision)
             status = res["status"]

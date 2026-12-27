@@ -53,6 +53,18 @@ scripts/whatsapp-send/whatsapp-send.py --to 1234567890 --message "test" --dry-ru
 - Group JID par typing try hota hai lekin live verify nahi hua; fail ho
   to warning ke saath message chala jata hai.
 - `--json` aakhir mein summary deta hai (har step ok/fail + message IDs).
+- **Observe guard direct raaste par bhi hai:** live window file
+  (`$WACLI_LIVE_WINDOW_FILE`, warna `whatsapp-agent/live-window.json`
+  relative) parhi jati hai. Observe mode mein window wali chat ko
+  (`--to`/`--presence-to` JID ya bare phone, ya `--to` exact chat
+  naam) message nahi jata — dry-run samet — jab tak
+  `--force-observe-override` na ho (sirf owner ke kehne par;
+  stderr + JSON `observe_override` log). Fail-closed: mode sirf
+  exact `reply` warna observe; `started_at`/`expires_at`
+  missing/ghalat ho to window expire; expiry started+240min clamp.
+  Window file hi na mile to ye guard lag nahi sakta — tab
+  approval_queue wala guard hi hifazat hai, is liye direct send ke
+  bajaye approval/live raasta behtar hai.
 
 ## Test
 
@@ -61,5 +73,7 @@ cd scripts/whatsapp-send && python3 -m unittest test_whatsapp_send -v
 ```
 
 Simulated runner se sequence verify hota hai (seen → typing → send →
-paused, har bubble par typing, failure cases, duration cap) — koi asal
-WhatsApp call nahi hoti.
+paused, har bubble par typing, failure cases, duration cap) aur
+synthetic window file se observe guard (JID/phone/naam block, force
+override log, fail-closed mode/expiry clamp) — koi asal WhatsApp
+call nahi hoti (14 tests).

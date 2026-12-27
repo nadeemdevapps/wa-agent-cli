@@ -200,7 +200,7 @@ summary:
 cd scripts/whatsapp-approval && python3 -m unittest test_approval_queue -v
 ```
 
-Simulated queue/tiers + fake recipient/db + fake pipeline (23 tests:
+Simulated queue/tiers + fake recipient/db + fake pipeline (51 tests:
 exact-naam tier resolution, group sender-name, unknown/business,
 self/Own Secondary guard, generic alias, alert_only refusal,
 add/edit/approve/dry-run, bina-approve send refusal, reject scrub,
@@ -232,14 +232,22 @@ par kuch nahi jata; ek incoming msg-id par dedupe claim
 `live_failure` alert queue mein jata hai taake main chat ko khabar mile.
 CLI approve/send par bhi dashboard jaisi thread-freshness hai.
 
-Adaptive delay (owner): conversation start par total 15s tak theek,
-continuous conversation mein total 3-6s. System khud pehchanta hai:
-incoming se pehle aakhri reply `LIVE_CONTINUOUS_WINDOW_SECS` (default
-600) ke andar ho to continuous. Typing profile: start 1.6-2.6s
-(baad walay bubbles 1.0-1.6s), continuous 0.7-1.2s (baad walay
-0.4-0.7s), bubble-gap 0.25/0.15s, paused sirf aakhri bubble ke baad,
-send `--post-send-wait 0` (daemon connection zinda hai; default 2s
-per bubble latency thi). Seen hamesha listener foran (1-2s).
+Adaptive delay (owner ki rule, target hai guarantee nahi):
+conversation start par total 15s tak theek aur mumkin hai;
+continuous conversation ka target total 3-6s hai — lekin asal
+hisaab ye hai ke reply pipeline akeli ~5.1s hai, aur hook wake
+0-5s (ausatan 2.5s) + agent ka waqt mila kar end-to-end aksar
+3-6s se upar jata hai. 3-6s ko daawa/waada kabhi mat karo. System
+khud pehchanta hai: incoming se pehle aakhri reply
+`LIVE_CONTINUOUS_WINDOW_SECS` (default 600) ke andar ho to
+continuous. Typing profile: start 1.6-2.6s (baad walay bubbles
+1.0-1.6s), continuous 0.7-1.2s (baad walay 0.4-0.7s), bubble-gap
+0.25/0.15s, paused sirf aakhri bubble ke baad, send
+`--post-send-wait 0` (daemon connection zinda hai; default 2s per
+bubble latency thi). **Seen asal faida hai:** listener agent wake
+ka intezar kiye baghair seen bhejta hai — production median
+~174ms, range 163-471ms; ~1ms wala number sirf pehle-se-read case
+hai jahan seen bhejna hi nahi para, asal seen latency nahi.
 Own Secondary test 2026-12-28: continuous 2 bubbles pipeline 5.1s, start
 1 bubble 4.0s (pehle: 1 bubble 7.2s, 2 bubbles 9.8s verify samet).
 
@@ -249,3 +257,24 @@ nahi aati — Muse khud main chat mein manage karta hai; queue record
 mehfooz rehta hai. Kharab live file crash nahi karti, expiry 240
 minute par clamp hai. Window file `live-window.json` (0600) mein sirf
 chat naam + hash + tier + mode + expiry + note hai.
+
+**Observe guard har send raaste par hai** (2026-12-28 HIGH fix):
+live-reply, CLI `approve --send`/`send` (`--to` override samet —
+bare phone/JID/naam teenon match), dashboard decision (payload se
+force kabhi forward nahi hota), pipeline aur `whatsapp-send.py`
+direct — observe window wali chat ko message nahi jata. Block par
+draft pending/approved hi rehta hai (decision consume nahi hota,
+reject phir bhi chalta hai). Sirf explicit
+`--force-observe-override` (owner khud kahe to) raasta kholta hai
+aur stderr + queue history/claim log + JSON `observe_override` mein
+log hota hai. **Fail-closed window:** mode sirf exact `reply` ho to
+reply, warna missing/typo/corrupt sab observe; `started_at`/
+`expires_at` missing/ghalat ho to window expire samjho, expiry
+`started_at`+240min clamp — kharab file window hamesha on nahi
+rakhti. **Freshness rowid-based** hai jab `--msg-id` (ya
+`--incoming-rowid`) diya ho: same-second naya message/own reply bhi
+stale karta hai, backfill purana message nahi; incoming
+edit/delete/revoke ho gaya ho to bhi reply rukta hai
+(`incoming_edited`/`incoming_deleted`). Alert field naam listener
+walay hi hain (`live_mode`, `seen_failed`, `live_window_active`);
+`live_failure` alert bhi wohi shape rakhta hai.

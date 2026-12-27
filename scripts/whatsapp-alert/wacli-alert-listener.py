@@ -65,7 +65,18 @@ Observe mode (`live-on --mode observe`, default): seen foran waisa hi,
 har incoming par `live_observe` alert, lekin agent sirf context ke
 liye jaagta hai aur `live-reply` code mein refuse hota hai jab tak
 owner "sambhal lo" keh kar mode reply par switch na kar de.
+
+Reliability (2026-12-28 HIGH fixes): seen worker thread mein hai,
+scan/alert kabhi seen ka wait nahi karte (flush grace 300ms, warna
+seen_pending + seen_failed follow-up). receipts=0 DB read-state se
+verify hota hai — cover ho to phone seen pehle (success), na ho to
+retry + seen_failed + retry queue (expiry ke saath, sirf usi chat ki
+live window par). Queue append lock ke saath atomic single write hai,
+alert_id dedupe crash duplicate rokta hai, hook ack wake ke baad
+karta hai. Heartbeat file + singleton flock bhi hai. Detail README
+"Alert/seen reliability" mein.
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -76,6 +87,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -105,6 +117,21 @@ DELEGATE_SOCKET = os.environ.get(
 IMPORTANT_NAMES = [s.strip() for s in
                    os.environ.get("WACLI_ALERT_IMPORTANT_NAMES", "🫠,Close Contact").split(",")
                    if s.strip()]
+# Seen kabhi alert/scan ko block na kare (2026-12-28 HIGH fix): seen
+# alag worker thread mein jata hai, flush sirf chhoti grace wait karta
+# hai taake aam case mein seen_receipts alert mein hi aa jaye. Socket
+# timeout pehle 8s tha, ab 2s (measured roundtrip <1ms; network ack
+# slow ho to job background mein rehta hai, alert late nahi hota).
+SEEN_TIMEOUT_SECS = float(os.environ.get("WACLI_SEEN_TIMEOUT_SECS", "2"))
+SEEN_GRACE_SECS = float(os.environ.get("WACLI_SEEN_GRACE_MS", "300")) / 1000.0
+SEEN_RETRY_EXPIRY_SECS = float(
+    os.environ.get("WACLI_SEEN_RETRY_EXPIRY_SECS", "1800"))
+HEARTBEAT = os.environ.get(
+    "WACLI_ALERT_HEARTBEAT",
+    os.path.join(os.path.dirname(STATE), "listener-heartbeat.json"))
+LOCK_FILE = os.environ.get(
+    "WACLI_ALERT_LOCK",
+    os.path.join(os.path.dirname(STATE), "listener.lock"))
 
 
 def log(msg):
@@ -160,7 +187,8 @@ def load_live_window(now=None):
     return data
 
 
-def _seen_via_socket(jid, msg_id, timeout=8.0):
+def _seen_via_socket(jid, msg_id, timeout=None):
+    timeout = SEEN_TIMEOUT_SECS if timeout is None else timeout
     """Daemon delegate socket par seedha mark-read request. Return
     receipts count, ya None agar daemon ne mana kiya. Connect hi na ho
     to ConnectionError uthata hai taake caller subprocess fallback le
@@ -224,7 +252,7 @@ def mark_seen_live(jid, msg_id, runner=None):
             rc, out, _err = runner(argv)
         else:
             proc = subprocess.run(argv, capture_output=True, text=True,
-                                  timeout=8)
+                                  timeout=SEEN_TIMEOUT_SECS + 1)
             rc, out = proc.returncode, proc.stdout
     except (OSError, subprocess.TimeoutExpired):
         return None, int((time.time() - t0) * 1000)
@@ -235,6 +263,146 @@ def mark_seen_live(jid, msg_id, runner=None):
         return int(json.loads(out).get("receipts", 0)), latency
     except (ValueError, AttributeError, TypeError):
         return None, latency
+
+
+def verify_read_cover(jid, rowid, ts):
+    """DB read-state is message ko cover karta hai? receipts=0 ka farq
+    yahi hai: cover ho to phone par seen pehle ho chuka tha (daemon ko
+    unread candidate mila hi nahi, blue ticks pehle ja chuke — success);
+    cover na ho to seen asal mein nahi gaya (candidate miss/disconnect)
+    — failure, retry chahiye. Daemon receipts>0 par read boundary
+    return se pehle hi advance kar deta hai, aur receipts=0 par boundary
+    chhoota hi nahi, is liye baad ka cover-check phone-seen ko sahi
+    pehchanta hai. Apni ro connection: worker thread se bhi safe."""
+    try:
+        conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=2)
+        try:
+            chat = conn.execute(
+                "SELECT unread_count, read_through_rowid, read_through_ts "
+                "FROM chats WHERE jid=?", (jid,)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    if not chat:
+        return False
+    return bool((rowid and (chat[1] or 0) >= rowid)
+                or (ts and (chat[2] or 0) >= ts and (chat[0] or 0) == 0))
+
+
+class SeenWorker:
+    """Seen background thread: scan/alert kabhi seen ka wait nahi karte.
+
+    Ek hi worker, jobs serial (seen order theek rehta hai). Queue mein
+    para purana job usi chat ke naye message se coalesce ho jata hai —
+    mark-read-through latest tak pehle walon ko bhi cover karta hai,
+    burst mein har message ka alag seen nahi jata. Job result event se
+    milta hai; flush sirf SEEN_GRACE_SECS tak wait karta hai, warna
+    alert seen_pending ke saath jata hai aur failure baad mein
+    follow-up alert + retry queue se agent tak pohanchta hai.
+    JID sirf job ki memory mein hai, state/queue/log mein kabhi nahi."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._queue = []
+        self._completed = []
+        self._next_id = 0
+        self._thread = None
+
+    def enqueue(self, jid, msg_id, key, rowid=None, ts=None, runner=None,
+                sender=None, live_mode=None, is_retry=False):
+        with self._cond:
+            for job in self._queue:
+                if job["key"] == key and not job["started"]:
+                    # Coalesce: latest message tak seen pehle walon ko
+                    # bhi cover karega.
+                    job.update(jid=jid, msg_id=msg_id, rowid=rowid, ts=ts,
+                               runner=runner, sender=sender or job["sender"],
+                               live_mode=live_mode or job["live_mode"])
+                    return job
+            self._next_id += 1
+            job = {"id": self._next_id, "jid": jid, "msg_id": msg_id,
+                   "key": key, "rowid": rowid, "ts": ts, "runner": runner,
+                   "sender": sender, "live_mode": live_mode,
+                   "is_retry": is_retry, "started": False,
+                   "superseded": False, "alert_queued_with": None,
+                   "event": threading.Event(), "result": None}
+            self._queue.append(job)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, name="seen-worker", daemon=True)
+                self._thread.start()
+            self._cond.notify()
+            return job
+
+    def _attempt(self, job):
+        """Ek seen koshish + receipts=0 verify. Return result dict."""
+        receipts, latency = mark_seen_live(
+            job["jid"], job["msg_id"], runner=job["runner"])
+        if receipts:
+            return {"ok": True, "receipts": receipts,
+                    "latency_ms": latency, "verified": True,
+                    "reason": None}
+        if receipts == 0:
+            if verify_read_cover(job["jid"], job["rowid"], job["ts"]):
+                # Phone seen pehle: failure nahi.
+                return {"ok": True, "receipts": 0, "latency_ms": latency,
+                        "verified": True, "reason": "already_read"}
+            return {"ok": False, "receipts": 0, "latency_ms": latency,
+                    "verified": False, "reason": "receipts0_uncovered"}
+        return {"ok": False, "receipts": None, "latency_ms": latency,
+                "verified": False, "reason": "seen_error"}
+
+    def _run(self):
+        while True:
+            with self._cond:
+                while not self._queue:
+                    self._cond.wait()
+                job = self._queue.pop(0)
+                job["started"] = True
+            try:
+                result = self._attempt(job)
+                if not result["ok"]:
+                    # Ek foran retry worker mein (transient socket/
+                    # candidate race); main thread is ka wait nahi karta.
+                    time.sleep(0.25)
+                    result = self._attempt(job)
+            except Exception as e:  # worker kabhi na mare
+                log(f"seen worker error: {type(e).__name__}")
+                result = {"ok": False, "receipts": None, "latency_ms": None,
+                          "verified": False, "reason": "seen_error"}
+            job["result"] = result
+            log(f"live seen receipts={result['receipts']} "
+                f"latency_ms={result['latency_ms']} ok={result['ok']}"
+                + (f" reason={result['reason']}" if result["reason"] else ""))
+            with self._cond:
+                self._completed.append(job)
+            job["event"].set()
+
+    def drain_completed(self):
+        with self._cond:
+            done, self._completed = self._completed, []
+            return done
+
+
+_seen_worker = SeenWorker()
+_seen_jobs = {}  # job_id -> job (runtime only, state mein nahi)
+
+
+def enqueue_seen(jid, msg_id, key, rowid=None, ts=None, runner=None,
+                 sender=None, live_mode=None, is_retry=False):
+    job = _seen_worker.enqueue(jid, msg_id, key, rowid=rowid, ts=ts,
+                               runner=runner, sender=sender,
+                               live_mode=live_mode, is_retry=is_retry)
+    _seen_jobs[job["id"]] = job
+    return job
+
+
+def _alert_id(kind, msg_id, count=1, ts=None):
+    """Deterministic dedupe id: crash ke baad wahi alert dobara queue/
+    wake ho to hook/agent is id se duplicate pehchan le."""
+    raw = f"{kind}|{msg_id}|{count}|{ts}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 def load_state(conn):
@@ -254,8 +422,10 @@ def load_state(conn):
 def save_state(state):
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     tmp = STATE + ".tmp"
+    # Runtime-only "_" keys (seen cache, scan cap flag) file mein nahi.
+    data = {k: v for k, v in state.items() if not k.startswith("_")}
     with open(tmp, "w") as f:
-        json.dump(state, f, ensure_ascii=False)
+        json.dump(data, f, ensure_ascii=False)
     os.chmod(tmp, 0o600)
     os.replace(tmp, STATE)
 
@@ -457,12 +627,16 @@ def load_seen(state):
         return
     seen = []
     try:
-        with open(QUEUE) as f:
-            for line in f.readlines()[-200:]:
-                try:
-                    seen.append(json.loads(line)["msg_id"])
-                except (ValueError, KeyError):
-                    pass
+        # Binary read: crash ki partial line adhoori UTF-8 bhi ho sakti
+        # hai, wo listener ko giraye nahi — corrupt line skip hoti hai,
+        # us ka alert pending state se dobara queue ho jata hai.
+        with open(QUEUE, "rb") as f:
+            lines = f.read().decode("utf-8", "replace").splitlines()
+        for line in lines[-200:]:
+            try:
+                seen.append(json.loads(line)["msg_id"])
+            except (ValueError, KeyError, TypeError):
+                pass
     except OSError:
         pass
     # Pending batches ke msg_id bhi duplicate na hon crash/restart ke baad.
@@ -493,12 +667,55 @@ def scan(conn, state, now=None, seen_runner=None):
            WHERE rowid > ?
            ORDER BY rowid ASC LIMIT 500""",
         (state["watermark_rowid"],)).fetchall()
+    # 500-row cap hit ho to main loop foran dobara scan karega, agli
+    # safety-scan (30s) ka intezar nahi — burst/backlog mein live
+    # message cap ke peeche late na ho.
+    state["_scan_capped"] = len(rows) >= 500
     if not rows:
         return 0
     own = None  # lazy: sirf group/preview ko chahiye, seen ko nahi
     live_window = load_live_window(now)
     pending = state.setdefault("pending", {})
     changed = 0
+    # SEEN SAB SE PEHLE, lekin worker thread mein: live incoming ke
+    # seen jobs poori batch processing (preview/group checks) se pehle
+    # enqueue ho jate hain aur parallel chalte hain — scan/alert seen
+    # ke network ack ka wait nahi karte. Burst mein jobs coalesce ho
+    # kar latest message tak ek hi seen jata hai.
+    seen_jobs = {}
+    if live_window:
+        seen_ids = set(state.get("_seen", []))
+        candidates = []
+        for row in rows:
+            jid = row["chat_jid"] or ""
+            if row["from_me"] or jid.endswith(
+                    ("@g.us", "@newsletter", "@bot", "@broadcast")):
+                continue
+            if chat_key(jid) != live_window.get("chat_hash"):
+                continue
+            if row["reaction_emoji"] or row["revoked"] \
+                    or row["deleted_for_me"]:
+                continue
+            if row["ts"] and row["ts"] < now - MAX_AGE_SECS:
+                continue
+            if row["msg_id"] in seen_ids:
+                continue
+            candidates.append(row)
+        if candidates:
+            # Burst coalesce scan par hi: sirf latest message tak ek
+            # seen job, pehle walay usi se cover ho jate hain.
+            last = candidates[-1]
+            sender = (last["sender_name"] or last["chat_name"]
+                      or "Unknown").strip() or "Unknown"
+            if sum(ch.isdigit() for ch in sender) >= 7:
+                sender = "Unknown"
+            job = enqueue_seen(
+                last["chat_jid"], last["msg_id"],
+                live_window["chat_hash"], rowid=last["rowid"],
+                ts=last["ts"], runner=seen_runner, sender=sender,
+                live_mode=live_window.get("mode"))
+            for row in candidates:
+                seen_jobs[row["rowid"]] = job
     for row in rows:
         jid = row["chat_jid"] or ""
         key = chat_key(jid)
@@ -540,14 +757,7 @@ def scan(conn, state, now=None, seen_runner=None):
         is_live = bool(live_window
                        and live_window.get("chat_hash") == key
                        and not is_group)
-        seen_receipts = seen_latency_ms = None
-        if is_live:
-            # SEEN SAB SE PEHLE. Baqi sab (preview, batch, state save)
-            # is ke baad hai.
-            seen_receipts, seen_latency_ms = mark_seen_live(
-                jid, row["msg_id"], runner=seen_runner)
-            log(f"live seen receipts={seen_receipts} "
-                f"latency_ms={seen_latency_ms}")
+        seen_job = seen_jobs.get(row["rowid"]) if is_live else None
         reasons = []
         if is_group:
             if own is None:
@@ -593,11 +803,15 @@ def scan(conn, state, now=None, seen_runner=None):
         # aakhri incoming unanswered hai (observe sirf tab jab reply
         # aakhri incoming ke BAAD ho).
         p["own_replied"] = False
-        if is_live and seen_receipts is not None:
-            # Seen scan mein ja chuka; flush dobara nahi bhejega.
-            p["seen_sent"] = True
-            p["seen_receipts"] = seen_receipts
-            p["seen_latency_ms"] = seen_latency_ms
+        if is_live and seen_job is not None:
+            # Seen worker mein ja chuka; flush job result grace wait
+            # se le ga, dobara seen nahi bhejega. Purana job supersede
+            # ho gaya (naya seen usay cover karega).
+            old_job = _seen_jobs.get(p.get("seen_job_id"))
+            if old_job is not None and old_job is not seen_job:
+                old_job["superseded"] = True
+            p["seen_job_id"] = seen_job["id"]
+            seen_job["sender"] = sender
         # Timer reset, lekin pehle message se max cap.
         p["deadline"] = min(now + wait, p["first_seen_wall"] + MAX_DEBOUNCE_SECS)
         changed += 1
@@ -625,8 +839,19 @@ def resolve_jid(conn, key):
 
 
 def flush_due(conn, state, now=None, seen_runner=None):
-    """Deadline guzre pending batches final check ke baad queue mein daalo."""
+    """Deadline guzre pending batches final check ke baad queue mein daalo.
+
+    Seen alert ko block nahi karta: live seen worker thread mein pehle
+    se chal raha hota hai, flush sirf SEEN_GRACE_SECS (default 300ms)
+    tak result ka wait karta hai taake aam case mein seen_receipts/
+    seen_failed alert mein hi aa jaye. Grace guzar jaye to alert
+    seen_pending ke saath foran jata hai; baad ki failure follow-up
+    seen_failed alert + retry queue se pohanchti hai (drain)."""
     now = time.time() if now is None else now
+    # Mukammal seen jobs settle + due retries, chahe koi batch due na ho.
+    settled = drain_seen_completions(state, now)
+    settled = process_seen_retries(conn, state, now,
+                                   seen_runner=seen_runner) or settled
     pending = state.get("pending", {})
     # Message pending ho phir live-on ho jaye to deadline foran
     # recompute: zero-debounce usi waqt mile, purana 45/15s na lage.
@@ -640,8 +865,36 @@ def flush_due(conn, state, now=None, seen_runner=None):
         p["live_mode"] = window.get("mode")
     due = [k for k, p in pending.items() if p["deadline"] <= now]
     if not due:
+        if settled:
+            save_state(state)
         return 0
+    # Live batch ka seen job na ho (message pending tha, phir live-on
+    # hua; ya restart ke baad job registry khaali hai) to ab enqueue
+    # karo — worker mein jayega, flush grace se zyada nahi rukega.
+    # Hash match lazmi: window switch ho to pehli chat ko seen nahi.
+    for key in due:
+        p = pending[key]
+        if p.get("live") and window \
+                and window.get("chat_hash") == key \
+                and p.get("seen_job_id") not in _seen_jobs \
+                and not p.get("seen_sent"):
+            jid = resolve_jid(conn, key)
+            if jid:
+                job = enqueue_seen(
+                    jid, p["msg_ids"][-1] if p["msg_ids"] else None, key,
+                    rowid=p["last_rowid"], ts=p["ts"], runner=seen_runner,
+                    sender=p["sender"], live_mode=window.get("mode"))
+                p["seen_job_id"] = job["id"]
+    # Grace wait: saaray due live jobs ke liye ek hi deadline, taake
+    # burst mein har batch alag grace na khaye.
+    grace_deadline = time.time() + SEEN_GRACE_SECS
+    for key in due:
+        job = _seen_jobs.get(pending[key].get("seen_job_id"))
+        if job is not None and not job["event"].is_set():
+            job["event"].wait(max(0.0, grace_deadline - time.time()))
+    drain_seen_completions(state, now)
     alerts = []
+    alert_jobs = []
     for key in due:
         p = pending.pop(key)
         jid = resolve_jid(conn, key)
@@ -666,10 +919,6 @@ def flush_due(conn, state, now=None, seen_runner=None):
                 (jid,)).fetchone()
         else:
             chat = None
-        # Seen sirf pakki nishani par: read-through last message ko cover
-        # kare, ya unread_count aur manual-unread marker dono 0 hon aur
-        # read-through kabhi set hua ho (warna count=0 history/delayed
-        # delivery par bhi ho sakta hai jab parha nahi gaya).
         # Sirf pakki nishani: read-through is batch ko cover kare.
         # unread_count=0 akela kaafi nahi (delayed/history import par bhi
         # 0 ho sakta hai jab parha nahi gaya) — false-cancel ka risk.
@@ -680,8 +929,6 @@ def flush_due(conn, state, now=None, seen_runner=None):
         # Scan-time live flag: window expire/switch ho jaye tab bhi
         # alert jata hai (agent ko khabar milna lazmi hai).
         was_live = bool(p.get("live"))
-        # Hash match lazmi: window switch ho jaye to pehli chat ko
-        # ghalat seen/note nahi jata.
         live = was_live and bool(
             window and window.get("chat_hash") == key)
         live_mode = (window.get("mode") if live and window
@@ -689,23 +936,47 @@ def flush_due(conn, state, now=None, seen_runner=None):
         own_replied = bool(p.get("own_replied"))
         observe = bool(was_live and (live_mode == "observe"
                                      or own_replied))
-        seen_receipts = p.get("seen_receipts")
-        seen_latency_ms = p.get("seen_latency_ms")
-        if live and jid and not p.get("seen_sent"):
-            # Seen scan mein nahi gaya tha (message pending tha, phir
-            # live-on hua, ya scan wala seen fail hua): ab bhej do.
-            # Seen-cancel yahan nahi lagta — seen hamari apni karwai hai.
-            seen_receipts, seen_latency_ms = mark_seen_live(
-                jid, p["msg_ids"][-1] if p["msg_ids"] else None,
-                runner=seen_runner)
-            log(f"live seen receipts={seen_receipts} "
-                f"latency_ms={seen_latency_ms}")
-        elif seen and not was_live:
+        if seen and not was_live:
             # owner ne window ke andar parh liya: aam chat ka alert
             # cancel. Live alert seen par kabhi cancel nahi — seen
             # listener ka apna ho ya phone ka, agent ko khabar milegi.
             log(f"alert cancel (seen ho gaya): {p['sender']}")
             continue
+        # Seen nateeja: job mukammal ho to receipts/failed pakka, warna
+        # seen_pending (failure baad mein follow-up alert se ayegi).
+        job = _seen_jobs.get(p.get("seen_job_id"))
+        seen_receipts = p.get("seen_receipts")
+        seen_latency_ms = p.get("seen_latency_ms")
+        seen_failed = False
+        seen_pending = False
+        seen_verified = bool(p.get("seen_sent"))
+        if was_live:
+            if job is not None and job["event"].is_set():
+                result = job["result"] or {}
+                seen_receipts = result.get("receipts")
+                seen_latency_ms = result.get("latency_ms")
+                seen_failed = not result.get("ok")
+                seen_verified = bool(result.get("verified"))
+            elif job is not None:
+                seen_pending = True
+                job["sender"] = p["sender"]
+                job["live_mode"] = live_mode
+            elif not p.get("seen_sent"):
+                # Seen gaya hi nahi (window expire/switch restart ke
+                # baad, ya jid resolve nahi hua): flag pakka jaye aur
+                # retry queue mein entry, taake window wapas aye to
+                # seen ho jaye.
+                seen_failed = True
+                retries = state.setdefault("seen_retry", [])
+                if not any(r.get("chat_hash") == key for r in retries):
+                    retries.append({
+                        "chat_hash": key,
+                        "msg_id": p["msg_ids"][-1] if p["msg_ids"] else None,
+                        "rowid": p["last_rowid"], "ts": p["ts"],
+                        "attempts": 0, "next_at": now + 30,
+                        "expires_at": now + SEEN_RETRY_EXPIRY_SECS,
+                        "reason": "seen_not_sent", "sender": p["sender"],
+                        "live_mode": live_mode, "in_flight": False})
         reasons = p.get("reasons", [])
         if own_replied:
             alert_text = ("owner ne khud reply kar diya hai — sirf "
@@ -715,8 +986,12 @@ def flush_due(conn, state, now=None, seen_runner=None):
                           "jawab na do jab tak owner sambhalne ko na kahe.")
         else:
             alert_text = None
+        kind = "live_observe" if observe else "message"
+        msg_id = p["msg_ids"][-1] if p["msg_ids"] else None
         alerts.append({
-            "type": "live_observe" if observe else "message",
+            "type": kind,
+            "kind": kind,
+            "alert_id": _alert_id(kind, msg_id, p["count"], p["ts"]),
             "alert_text": alert_text,
             "ts": p["ts"],
             "time_pkt": time_pkt(p["ts"]),
@@ -730,33 +1005,228 @@ def flush_due(conn, state, now=None, seen_runner=None):
             "reasons": reasons,
             "mention": "mention" in reasons,
             "quote_reply": "quote_reply" in reasons,
-            "msg_id": p["msg_ids"][-1] if p["msg_ids"] else None,
+            "msg_id": msg_id,
             "live": was_live,
             "live_window_active": live,
             "live_mode": live_mode,
+            # Approval side mode ko "mode" kehta hai; dono bhejo taake
+            # jo side jo parhe, observe/reply pakka mile.
+            "mode": live_mode,
             "own_replied": own_replied,
             "live_note": window.get("note") if live and window else None,
-            "seen_failed": bool(p.get("live") and seen_receipts is None),
+            "seen_failed": seen_failed,
+            "seen_pending": seen_pending,
             "seen_receipts": seen_receipts,
             "seen_latency_ms": seen_latency_ms,
+            "seen_verified": seen_verified,
             "incoming_ts": p["ts"],
         })
+        alert_jobs.append((job, seen_pending))
+    queued = 0
     if alerts:
-        os.makedirs(os.path.dirname(QUEUE), exist_ok=True)
-        with open(QUEUE, "a") as f:
-            for a in alerts:
-                f.write(json.dumps(a, ensure_ascii=False) + "\n")
-        os.chmod(QUEUE, 0o600)
-        log(f"{len(alerts)} batched alert(s) queued")
+        # Crash dedupe: pichli dafa append ho gaya tha lekin state save
+        # se pehle crash ho gaya to wahi alert_id queue mein pehle se
+        # hai — dobara na daalo.
+        existing = _queue_existing_ids()
+        fresh = [a for a in alerts if a["alert_id"] not in existing]
+        if len(fresh) < len(alerts):
+            log(f"{len(alerts) - len(fresh)} duplicate alert(s) dedupe "
+                "(crash re-flush)")
+        queued = _append_queue(fresh)
+        if queued:
+            log(f"{queued} batched alert(s) queued")
+        for job, was_pending in alert_jobs:
+            if job is not None:
+                job["alert_queued_with"] = (
+                    "unknown" if was_pending else "known")
+                if not was_pending:
+                    _seen_jobs.pop(job["id"], None)
     save_state(state)
+    return queued
+
+
+def _queue_lock():
+    """Queue file ka flock (hook ke saath shared): hook consume/truncate
+    aur listener append ek doosray ke darmiyan na ghusein — truncate
+    race mein naya alert urnay wala raasta band. Lock sirf append/read
+    ke chand microseconds ke liye hai, seen is se pehle ja chuka hota
+    hai, latency par asar nahi."""
+    os.makedirs(os.path.dirname(QUEUE), exist_ok=True)
+    fd = os.open(QUEUE + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _append_queue(alerts):
+    """Alerts queue mein atomic append: saari lines ek hi write() mein,
+    taake crash par adhoori line sirf aakhri ho sakay aur wo bhi agli
+    append par newline se alag ho jaye (nayi line corrupt line se
+    chipke nahi). Return: kitne alerts likhe."""
+    if isinstance(alerts, dict):
+        alerts = [alerts]
+    if not alerts:
+        return 0
+    payload = "".join(json.dumps(a, ensure_ascii=False) + "\n"
+                      for a in alerts).encode()
+    lock_fd = _queue_lock()
+    try:
+        fd = os.open(QUEUE, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o600)
+        try:
+            size = os.fstat(fd).st_size
+            if size:
+                # Aakhri byte newline nahi = pichli crash ki partial
+                # line; pehle newline daal kar use alag corrupt line
+                # bana do, naya alert saaf line par jaye.
+                last = os.pread(fd, 1, size - 1)
+                if last != b"\n":
+                    payload = b"\n" + payload
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(QUEUE, 0o600)
+        except OSError:
+            pass
+    finally:
+        os.close(lock_fd)  # flock release
     return len(alerts)
 
 
-def _append_queue(alert):
-    os.makedirs(os.path.dirname(QUEUE), exist_ok=True)
-    with open(QUEUE, "a") as f:
-        f.write(json.dumps(alert, ensure_ascii=False) + "\n")
-    os.chmod(QUEUE, 0o600)
+def _queue_existing_ids():
+    """Queue mein pehle se maujood alert_id/msg_id set (crash ke baad
+    re-flush duplicate rokne ke liye). Corrupt/partial lines skip."""
+    ids = set()
+    lock_fd = _queue_lock()
+    try:
+        try:
+            with open(QUEUE, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 512 * 1024))
+                data = f.read()
+        except OSError:
+            return ids
+    finally:
+        os.close(lock_fd)
+    for line in data.decode("utf-8", "replace").splitlines():
+        try:
+            a = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(a, dict):
+            for k in ("alert_id", "msg_id"):
+                if a.get(k):
+                    ids.add(a[k])
+    return ids
+
+
+def drain_seen_completions(state, now=None):
+    """Worker ke mukammal seen jobs main thread par settle karo:
+    failure par retry queue entry (chat hash + msg_id, JID kabhi nahi,
+    expiry ke saath) aur agar alert seen_pending ke saath ja chuka tha
+    to seen_failed follow-up alert, taake flag agent tak lazmi
+    pohanchay. Return: state badla ya nahi."""
+    now = time.time() if now is None else now
+    changed = False
+    for job in _seen_worker.drain_completed():
+        if job.get("drained"):
+            continue
+        job["drained"] = True
+        # Registry se tab hatao jab alert ja chuka ho; warna pending
+        # batch ko flush par job result chahiye hoga.
+        if job["alert_queued_with"] is not None or job["superseded"]:
+            _seen_jobs.pop(job["id"], None)
+        result = job["result"] or {}
+        retries = state.setdefault("seen_retry", [])
+        if result.get("ok"):
+            if job["is_retry"]:
+                before = len(retries)
+                retries[:] = [r for r in retries
+                              if r.get("chat_hash") != job["key"]]
+                changed = changed or len(retries) != before
+                log("seen retry kamyab, queue se hata")
+            continue
+        if job["superseded"] and not job["is_retry"]:
+            continue  # naya seen isay cover karega, alag retry nahi
+        existing = next((r for r in retries
+                         if r.get("chat_hash") == job["key"]), None)
+        if existing is None:
+            retries.append({
+                "chat_hash": job["key"], "msg_id": job["msg_id"],
+                "rowid": job["rowid"], "ts": job["ts"], "attempts": 0,
+                "next_at": now + 30,
+                "expires_at": now + SEEN_RETRY_EXPIRY_SECS,
+                "reason": result.get("reason"),
+                "sender": job["sender"], "live_mode": job["live_mode"],
+                "in_flight": False})
+        else:
+            existing.update(msg_id=job["msg_id"], rowid=job["rowid"],
+                             ts=job["ts"], reason=result.get("reason"),
+                             in_flight=False)
+            if job["is_retry"]:
+                existing["attempts"] = existing.get("attempts", 0) + 1
+                backoff = min(30 * (2 ** existing["attempts"]), 600)
+                existing["next_at"] = now + backoff
+        changed = True
+        log(f"seen fail ({result.get('reason')}), retry queue mein dala")
+        if job["alert_queued_with"] == "unknown":
+            mode = job["live_mode"]
+            text = ("Live seen nahi gaya (seen_failed) — sender ko blue "
+                    "ticks nahi mile hongay; retry queue mein hai.")
+            _append_queue({
+                "type": "seen_failed", "kind": "seen_failed",
+                "alert_id": _alert_id("seen_failed", job["msg_id"]),
+                "alert_text": text, "ts": job["ts"],
+                "time_pkt": time_pkt(job["ts"]),
+                "sender": job["sender"] or "Unknown",
+                "preview": text, "previews": [text], "quoted": None,
+                "count": 1, "seen": False, "group": None, "reasons": [],
+                "mention": False, "quote_reply": False,
+                "msg_id": job["msg_id"], "live": True,
+                "live_window_active": True, "live_mode": mode,
+                "mode": mode, "own_replied": False, "live_note": None,
+                "seen_failed": True, "seen_pending": False,
+                "seen_receipts": result.get("receipts"),
+                "seen_latency_ms": result.get("latency_ms"),
+                "seen_verified": False, "incoming_ts": job["ts"]})
+            log("seen_failed follow-up alert queued")
+    return changed
+
+
+def process_seen_retries(conn, state, now=None, seen_runner=None):
+    """Due seen retries dobara bhejo — sirf tab jab live window ab bhi
+    usi chat ki ho (window switch/expire ke baad ghalat chat par seen
+    nahi jata; entry expiry par gir jati hai). Sync disconnect par
+    failure wapas retry queue mein backoff ke saath jata hai, connected
+    hotay hi agli koshish kamyab ho jati hai."""
+    now = time.time() if now is None else now
+    retries = state.get("seen_retry", [])
+    if not retries:
+        return False
+    changed = False
+    window = load_live_window(now)
+    for entry in list(retries):
+        if entry.get("expires_at", 0) <= now:
+            retries.remove(entry)
+            changed = True
+            log("seen retry expiry, hata diya")
+            continue
+        if entry.get("in_flight") or entry.get("next_at", 0) > now:
+            continue
+        if not window or window.get("chat_hash") != entry["chat_hash"]:
+            continue  # window is chat ki nahi; expiry tak intezar
+        jid = resolve_jid(conn, entry["chat_hash"])
+        if not jid:
+            continue
+        entry["in_flight"] = True
+        changed = True
+        enqueue_seen(jid, entry.get("msg_id"), entry["chat_hash"],
+                     rowid=entry.get("rowid"), ts=entry.get("ts"),
+                     runner=seen_runner, sender=entry.get("sender"),
+                     live_mode=entry.get("live_mode") or window.get("mode"),
+                     is_retry=True)
+        log("seen retry bheja")
+    return changed
 
 
 def check_session_revoked(state, now=None):
@@ -794,8 +1264,19 @@ def check_session_revoked(state, now=None):
     except (ValueError, OverflowError):
         pass
     text = "WhatsApp session band ho gaya hai, re-pair chahiye."
+    msg_id = f"session-revoked-{digest[:16]}"
+    alert_id = _alert_id("session_revoked", msg_id, 1, ts)
+    existing_ids = _queue_existing_ids()
+    if alert_id in existing_ids or msg_id in existing_ids:
+        # Crash append ke baad, state save se pehle hua tha: alert
+        # queue mein pehle se hai, duplicate na daalo.
+        state["session_revoked_alerted_hash"] = digest
+        save_state(state)
+        return False
     _append_queue({
         "type": "session_revoked",
+        "kind": "session_revoked",
+        "alert_id": alert_id,
         "ts": ts,
         "time_pkt": time_pkt(ts),
         "sender": "WhatsApp session",
@@ -808,7 +1289,13 @@ def check_session_revoked(state, now=None):
         "group": None,
         "reasons": ["session_revoked"],
         "reason": fields.get("reason") or "logged_out",
-        "msg_id": f"session-revoked-{digest[:16]}",
+        "msg_id": msg_id,
+        "live": False,
+        "live_mode": None,
+        "mode": None,
+        "seen_failed": False,
+        "seen_pending": False,
+        "incoming_ts": ts,
     })
     state["session_revoked_alerted_hash"] = digest
     save_state(state)
@@ -886,8 +1373,59 @@ def wal_signature():
     return tuple(sig)
 
 
+_heartbeat_last = 0.0
+
+
+def write_heartbeat(state, force=False):
+    """Har loop/scan par timestamp file: watchdog/coordinator is se
+    pehchane ke listener zinda hai ya atak gaya (process maujood hona
+    kaafi nahi). Throttle 1s; atomic replace; number/JID nahi."""
+    global _heartbeat_last
+    now = time.time()
+    if not force and now - _heartbeat_last < 1.0:
+        return
+    _heartbeat_last = now
+    try:
+        os.makedirs(os.path.dirname(HEARTBEAT), exist_ok=True)
+        tmp = HEARTBEAT + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"ts": now, "pid": os.getpid(),
+                       "watermark_rowid": state.get("watermark_rowid"),
+                       "pending": len(state.get("pending", {})),
+                       "seen_retry": len(state.get("seen_retry", []))}, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, HEARTBEAT)
+    except OSError:
+        pass
+
+
+_lock_fd = None
+
+
+def acquire_singleton_lock():
+    """Ek hi listener instance: flock non-blocking. Doosra instance
+    (watchdog galti se dobara chala de) seen/alert duplicate na kare —
+    lock na mile to False, caller exit kar de. Lock fd process ki
+    zindagi bhar khula rehta hai; crash par OS khud release kar deta
+    hai, stale lock ka masla nahi."""
+    global _lock_fd
+    os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+    fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return False
+    _lock_fd = fd
+    return True
+
+
 def main():
     once = "--once" in sys.argv
+    if not acquire_singleton_lock():
+        log("doosra listener instance pehle se chal raha hai, exit")
+        print("already running (singleton lock)")
+        sys.exit(3)
     conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=5)
     state = load_state(conn)
     max_rowid = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM messages").fetchone()[0]
@@ -902,11 +1440,17 @@ def main():
         f"debounce={DEBOUNCE_SECS}s important={IMPORTANT_DEBOUNCE_SECS}s "
         f"pending_recovered={len(state.get('pending', {}))} "
         f"group_alert=mention+quote_reply session_revoked_alert=on")
+    write_heartbeat(state, force=True)
     if once:
-        scan(conn, state)
-        queued = flush_due(conn, state)
+        queued = 0
+        while True:
+            scan(conn, state)
+            queued += flush_due(conn, state)
+            if not state.get("_scan_capped"):
+                break
         if check_session_revoked(state):
             queued += 1
+        write_heartbeat(state, force=True)
         print(f"queued={queued}")
         return
     # Start par hi marker check: listener band tha aur session revoke
@@ -946,14 +1490,25 @@ def main():
             sig = new_sig
             last_scan = time.time()
             try:
-                scan(conn, state)
+                # 500-row cap hit ho to foran dobara scan (flush darmiyan
+                # mein, taake live alert backlog ke peeche late na ho).
+                while True:
+                    scan(conn, state)
+                    flush_due(conn, state)
+                    write_heartbeat(state)
+                    if not state.get("_scan_capped"):
+                        break
             except sqlite3.Error as e:
                 log(f"scan error: {e}")
-                time.sleep(2)
+                time.sleep(0.5)
         try:
+            # flush seen completions drain + due seen retries bhi
+            # karta hai; session check ki wajah se loop kam az kam
+            # har 2s jaagta hai, retry/heartbeat usi cadence par hain.
             flush_due(conn, state)
         except sqlite3.Error as e:
             log(f"flush error: {e}")
+        write_heartbeat(state)
 
 
 if __name__ == "__main__":

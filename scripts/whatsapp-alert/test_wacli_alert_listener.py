@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -37,6 +38,11 @@ class ListenerTest(unittest.TestCase):
         listener.LOG = os.path.join(d, "logs", "listener.log")
         listener.LIVE_FILE = os.path.join(d, "live-window.json")
         listener.DELEGATE_SOCKET = os.path.join(d, "no-daemon.sock")
+        listener.HEARTBEAT = os.path.join(d, "alerts", "heartbeat.json")
+        listener.LOCK_FILE = os.path.join(d, "alerts", "listener.lock")
+        listener._heartbeat_last = 0.0
+        listener._seen_jobs.clear()
+        listener._seen_worker.drain_completed()
         listener._jid_cache.clear()
         listener._live_cache.update(mtime=None, data=None)
         listener._reset_own_cache()
@@ -434,6 +440,187 @@ class ListenerTest(unittest.TestCase):
         self.assertTrue(watcher.wait(5))
         self.assertLess(time.time() - t0, 1.0)
 
+    # --- HIGH fixes (2026-12-28): seen verify/retry, non-blocking,
+    # queue durability, heartbeat/singleton ---
+
+    def wait_until(self, pred, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pred():
+                return True
+            time.sleep(0.02)
+        return pred()
+
+    def test_receipts0_uncovered_seen_failed_and_retry_queue(self):
+        self.write_live(chat=OTHER)
+        self.add(chat=OTHER, chat_name="Ali", text="seen nahi gaya")
+        calls, fake = self._seen_runner(receipts=0)
+        listener.scan(self.conn, self.state, now=NOW, seen_runner=fake)
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW, seen_runner=fake), 1)
+        (a,) = self.queue()
+        self.assertTrue(a["seen_failed"])
+        self.assertFalse(a["seen_verified"])
+        self.assertEqual(len(calls), 2)  # worker mein ek foran retry
+        (entry,) = self.state["seen_retry"]
+        self.assertNotIn(OTHER, json.dumps(self.state))
+        calls2, fake2 = self._seen_runner(receipts=1)
+        self.assertTrue(listener.process_seen_retries(
+            self.conn, self.state, now=NOW + 31, seen_runner=fake2))
+        self.assertTrue(self.wait_until(
+            lambda: listener.drain_seen_completions(
+                self.state, now=NOW + 32) or not self.state["seen_retry"]))
+        self.assertEqual(self.state["seen_retry"], [])
+        self.assertEqual(len(calls2), 1)
+
+    def test_receipts0_phone_seen_first_not_failure(self):
+        self.write_live(chat=OTHER)
+        self.add(chat=OTHER, chat_name="Ali", text="phone par parha")
+        self.conn.execute("INSERT INTO chats VALUES (?,?,?,?,?)",
+                          (OTHER, 0, 0, self.rowid, int(NOW)))
+        self.conn.commit()
+        calls, fake = self._seen_runner(receipts=0)
+        listener.scan(self.conn, self.state, now=NOW, seen_runner=fake)
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW, seen_runner=fake), 1)
+        (a,) = self.queue()
+        self.assertFalse(a["seen_failed"])
+        self.assertTrue(a["seen_verified"])
+        self.assertEqual(a["mode"], "reply")
+        self.assertEqual(a["kind"], "message")
+        self.assertTrue(a["alert_id"])
+        self.assertEqual(self.state.get("seen_retry", []), [])
+        self.assertEqual(len(calls), 1)
+
+    def test_slow_seen_does_not_block_alert(self):
+        self.write_live(chat=OTHER, mode="observe")
+        self.add(chat=OTHER, chat_name="Ali", text="slow seen")
+        def slow(argv):
+            time.sleep(1.2)
+            return 0, json.dumps({"receipts": 1}), ""
+        t0 = time.time()
+        listener.scan(self.conn, self.state, now=NOW, seen_runner=slow)
+        self.assertLess(time.time() - t0, 0.5)
+        t0 = time.time()
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW, seen_runner=slow), 1)
+        self.assertLess(time.time() - t0, 0.9)
+        (a,) = self.queue()
+        self.assertTrue(a["seen_pending"])
+        self.assertFalse(a["seen_failed"])
+        self.assertEqual(a["type"], "live_observe")
+        self.assertEqual(a["mode"], "observe")
+        self.assertTrue(self.wait_until(
+            lambda: listener.drain_seen_completions(
+                self.state, now=NOW + 5) or not listener._seen_jobs))
+        self.assertEqual(len(self.queue()), 1)
+
+    def test_slow_seen_failure_followup_alert(self):
+        self.write_live(chat=OTHER)
+        self.add(chat=OTHER, chat_name="Ali", text="slow fail")
+        def slow_fail(argv):
+            time.sleep(0.6)
+            return 1, "", "disconnect"
+        listener.scan(self.conn, self.state, now=NOW,
+                      seen_runner=slow_fail)
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW, seen_runner=slow_fail), 1)
+        self.assertTrue(self.queue()[0]["seen_pending"])
+        self.assertTrue(self.wait_until(
+            lambda: listener.drain_seen_completions(
+                self.state, now=NOW + 5) and len(self.queue()) == 2,
+            timeout=8))
+        followup = self.queue()[1]
+        self.assertEqual(followup["type"], "seen_failed")
+        self.assertTrue(followup["seen_failed"])
+        self.assertEqual(len(self.state["seen_retry"]), 1)
+
+    def test_live_burst_seen_coalesced_one_job(self):
+        self.write_live(chat=OTHER)
+        for i in range(3):
+            self.add(chat=OTHER, chat_name="Ali", text=f"burst {i}")
+        calls = []
+        def slow(argv):
+            calls.append(argv)
+            time.sleep(0.3)
+            return 0, json.dumps({"receipts": 3}), ""
+        t0 = time.time()
+        listener.scan(self.conn, self.state, now=NOW, seen_runner=slow)
+        self.assertLess(time.time() - t0, 0.25)
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW, seen_runner=slow), 1)
+        (a,) = self.queue()
+        self.assertEqual(a["count"], 3)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("m3", calls[0][-1])
+
+    def test_scan_cap_flag_for_immediate_rescan(self):
+        rows = [(i, GROUP, "Test Group", f"m{i}", OTHER, "Ali",
+                 int(NOW), 0, "aam", "aam", None, None, None, None,
+                 None, 0, 0) for i in range(1, 503)]
+        self.conn.executemany(
+            "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows)
+        self.conn.commit()
+        listener.scan(self.conn, self.state, now=NOW)
+        self.assertTrue(self.state["_scan_capped"])
+        self.assertEqual(self.state["watermark_rowid"], 500)
+        listener.scan(self.conn, self.state, now=NOW)
+        self.assertFalse(self.state["_scan_capped"])
+        self.assertEqual(self.state["watermark_rowid"], 502)
+
+    def test_queue_partial_line_and_crash_dedupe(self):
+        os.makedirs(os.path.dirname(listener.QUEUE), exist_ok=True)
+        with open(listener.QUEUE, "wb") as f:
+            f.write(b'{"type": "mess')
+        self.add(chat=OTHER, chat_name="Ali", text="dm hello")
+        listener.scan(self.conn, self.state, now=NOW)
+        pending_copy = json.loads(json.dumps(self.state["pending"]))
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW + 10_000), 1)
+        lines = open(listener.QUEUE, "rb").read().decode().splitlines()
+        self.assertEqual(lines[0], '{"type": "mess')
+        self.assertEqual(json.loads(lines[1])["preview"], "dm hello")
+        self.state["pending"] = pending_copy
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW + 10_000), 0)
+        self.assertEqual(len(open(listener.QUEUE).readlines()), 2)
+
+    def test_load_seen_tolerates_corrupt_binary(self):
+        os.makedirs(os.path.dirname(listener.QUEUE), exist_ok=True)
+        with open(listener.QUEUE, "wb") as f:
+            f.write(b'{"msg_id": "m1"}\n\xff\xfe garbage\n{"msg_id": "m2"}')
+        listener.load_seen(self.state)
+        self.assertIn("m1", self.state["_seen"])
+        self.assertIn("m2", self.state["_seen"])
+
+    def test_seen_retry_expiry_and_window_guard(self):
+        self.state["seen_retry"] = [{
+            "chat_hash": listener.chat_key(OTHER), "msg_id": "m1",
+            "rowid": 1, "ts": int(NOW), "attempts": 0,
+            "next_at": NOW, "expires_at": NOW + 10, "in_flight": False}]
+        calls, fake = self._seen_runner()
+        listener.process_seen_retries(self.conn, self.state, now=NOW + 1,
+                                      seen_runner=fake)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(self.state["seen_retry"]), 1)
+        listener.process_seen_retries(self.conn, self.state, now=NOW + 11,
+                                      seen_runner=fake)
+        self.assertEqual(self.state["seen_retry"], [])
+
+    def test_heartbeat_and_singleton_lock(self):
+        listener.write_heartbeat(self.state, force=True)
+        hb = json.load(open(listener.HEARTBEAT))
+        self.assertEqual(hb["pid"], os.getpid())
+        self.assertGreater(hb["ts"], 0)
+        self.assertTrue(listener.acquire_singleton_lock())
+        try:
+            self.assertFalse(listener.acquire_singleton_lock())
+        finally:
+            os.close(listener._lock_fd)
+            listener._lock_fd = None
+
+
     # --- session band / revoke ---
 
     def write_marker(self, recorded="2026-12-24T13:00:00+00:00"):
@@ -460,6 +647,151 @@ class ListenerTest(unittest.TestCase):
         self.assertTrue(listener.check_session_revoked(reloaded, now=NOW))
         self.assertEqual(len(self.queue()), 2)
 
+
+class HookQueueCheckTest(unittest.TestCase):
+    """hook-queue-check.sh synthetic tests: stub runtime, temp queue.
+    Asal queue/live window bilkul nahi chhoota."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.queue = os.path.join(d, "queue.jsonl")
+        self.state_dir = os.path.join(d, "hook-state")
+        os.makedirs(self.state_dir)
+        self.log = os.path.join(d, "wake.log")
+        self.runtime = os.path.join(d, "runtime.sh")
+        with open(self.runtime, "w") as f:
+            f.write(
+                'wake() { echo "WAKE $1" >> "$WAKE_LOG"; '
+                'echo "$2" >> "$WAKE_LOG.payload"; '
+                'if [ -n "${WAKE_APPEND:-}" ]; then '
+                'printf "%s\\n" "$WAKE_APPEND" >> "$WACLI_ALERT_QUEUE"; fi; '
+                'return "${WAKE_RC:-0}"; }\n'
+                'silent() { echo "SILENT $1" >> "$WAKE_LOG"; }\n')
+        self.script = os.path.join(HERE, "hook-queue-check.sh")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_hook(self, **extra_env):
+        env = dict(os.environ, HATCH_HOOK_RUNTIME=self.runtime,
+                   HATCH_HOOK_STATE_DIR=self.state_dir,
+                   WACLI_ALERT_QUEUE=self.queue, WAKE_LOG=self.log,
+                   **extra_env)
+        return subprocess.run(["bash", self.script], env=env,
+                              capture_output=True, text=True, timeout=30)
+
+    def write_alerts(self, alerts, mode="w"):
+        with open(self.queue, mode) as f:
+            for a in alerts:
+                f.write(json.dumps(a) + "\n")
+
+    def payload(self):
+        with open(self.log + ".payload") as f:
+            return json.loads(f.readlines()[-1])
+
+    def wake_count(self):
+        try:
+            return open(self.log).read().count("WAKE")
+        except OSError:
+            return 0
+
+    def alert(self, i=1, **kw):
+        a = {"type": "message", "sender": "Ali", "preview": f"msg {i}",
+             "previews": [f"msg {i}"], "count": 1, "msg_id": f"m{i}",
+             "alert_id": f"aid{i}", "ts": int(NOW), "live": True,
+             "live_mode": "observe", "mode": "observe",
+             "seen_failed": False}
+        a.update(kw)
+        return a
+
+    def test_wake_fail_alert_not_consumed_then_ack(self):
+        self.write_alerts([self.alert(1)])
+        r = self.run_hook(WAKE_RC="1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("aid1", open(self.queue).read())
+        r = self.run_hook(WAKE_RC="0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.wake_count(), 2)
+        self.assertEqual(self.payload()["alert_ids"], ["aid1"])
+        self.assertEqual(self.payload()["alerts"][0]["mode"], "observe")
+        self.assertEqual(open(self.queue).read(), "")
+        r = self.run_hook()
+        self.assertEqual(self.wake_count(), 2)
+
+    def test_corrupt_offset_does_not_skip_queue(self):
+        self.write_alerts([self.alert(1)])
+        with open(os.path.join(self.state_dir, "queue-offset"), "w") as f:
+            f.write("garbage{{{")
+        r = self.run_hook()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.wake_count(), 1)
+
+    def test_offset_beyond_size_truncate_does_not_skip(self):
+        self.write_alerts([self.alert(1)])
+        with open(os.path.join(self.state_dir, "queue-offset"), "w") as f:
+            f.write("999999")
+        r = self.run_hook()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.wake_count(), 1)
+        self.assertEqual(self.payload()["count"], 1)
+
+    def test_append_during_wake_preserved(self):
+        self.write_alerts([self.alert(1)])
+        r = self.run_hook(WAKE_APPEND=json.dumps(self.alert(2)))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("aid2", open(self.queue).read())
+        self.assertNotIn("aid1", open(self.queue).read())
+        r = self.run_hook()
+        self.assertEqual(self.payload()["alert_ids"], ["aid2"])
+
+    def test_many_alerts_summary_not_dropped(self):
+        self.write_alerts([self.alert(i) for i in range(1, 61)])
+        r = self.run_hook()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p = self.payload()
+        self.assertEqual(p["count"], 60)
+        self.assertEqual(len(p["alerts"]), 50)
+        self.assertEqual(p["more"], 10)
+        self.assertEqual(len(p["more_summary"]), 10)
+        self.assertEqual(p["more_summary"][-1]["preview"], "msg 60")
+        self.assertEqual(len(p["alert_ids"]), 60)
+
+    def test_partial_and_corrupt_lines(self):
+        with open(self.queue, "w") as f:
+            f.write(json.dumps(self.alert(1)) + "\n")
+            f.write("corrupt line\n")
+            f.write('{"type": "message", "alert_id": "aid2", "sen')
+        r = self.run_hook()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p = self.payload()
+        self.assertEqual(p["count"], 1)
+        self.assertEqual(p["corrupt_lines"], 1)
+        self.assertIn("aid2", open(self.queue).read())
+        with open(self.queue, "a") as f:
+            f.write('der": "Ali", "preview": "doosra", "msg_id": "m2"}\n')
+        r = self.run_hook()
+        self.assertEqual(self.payload()["alert_ids"], ["aid2"])
+
+    def test_acked_alert_deduped_on_reappend(self):
+        self.write_alerts([self.alert(1)])
+        self.run_hook()
+        self.assertEqual(self.wake_count(), 1)
+        self.write_alerts([self.alert(1)], mode="a")
+        r = self.run_hook()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.wake_count(), 1)
+        self.assertEqual(open(self.queue).read(), "")
+
+    def test_seen_failed_forwarded(self):
+        self.write_alerts([self.alert(
+            1, type="seen_failed", kind="seen_failed", seen_failed=True)])
+        r = self.run_hook()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p = self.payload()
+        self.assertTrue(p["seen_failed"])
+        self.assertTrue(p["alerts"][0]["seen_failed"])
+        self.assertEqual(p["alerts"][0]["kind"], "seen_failed")
 
 if __name__ == "__main__":
     unittest.main()

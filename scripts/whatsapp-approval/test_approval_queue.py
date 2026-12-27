@@ -254,6 +254,8 @@ class DecisionTest(unittest.TestCase):
         import approval_queue as aq
         self.aq = aq
         self.pipeline_calls = []
+        # Hermetic: asal live window tests ko kabhi asar na kare.
+        self.live = root / "live-window.json"
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -292,10 +294,20 @@ class DecisionTest(unittest.TestCase):
         return 0, '{"ok": true}', ""
 
     def decide(self, decision="approve", revision=1, bubbles=None,
-               rid="aq-test01"):
+               rid="aq-test01", **kw):
         return self.aq.apply_decision(
             rid, revision, decision, bubbles=bubbles, queue=self.queue,
-            db=self.db, runner=self.fake_runner, verify_timeout=3)
+            db=self.db, runner=self.fake_runner, verify_timeout=3,
+            live_file=self.live, **kw)
+
+    def write_window(self, mode="observe", chat="Ali", jid=None, **over):
+        now = int(time.time())
+        data = {"chat_name": chat,
+                "chat_hash": self.aq.chat_key(jid or self.jid),
+                "mode": mode, "started_at": now,
+                "expires_at": now + 600, "note": None, **over}
+        self.live.write_text(json.dumps(data, ensure_ascii=False))
+        return data
 
     def record(self):
         return json.loads(self.queue.read_text().splitlines()[0])
@@ -380,13 +392,50 @@ class DecisionTest(unittest.TestCase):
         self.make_draft()
         res = self.aq.apply_decision(
             "aq-test01", 1, "approve", queue=self.queue, db=self.db,
-            runner=lambda argv: (1, "", "seen fail"), verify_timeout=1)
+            runner=lambda argv: (1, "", "seen fail"), verify_timeout=1,
+            live_file=self.live)
         self.assertEqual(res["status"], "failed")
         self.assertEqual(self.record()["status"], "failed")
         # repeat decision bhi send nahi karega (consume ho chuka)
         res = self.decide()
         self.assertEqual(res["status"], "conflict")
 
+
+
+    # --- observe guard: dashboard decision raasta ---
+    def test_observe_blocks_dashboard_approve_pending_no_send(self):
+        self.make_draft()
+        self.write_window("observe")
+        for decision, kw in (("approve", {}),
+                             ("edit_approve", {"bubbles": ["naya"]})):
+            res = self.decide(decision, **kw)
+            self.assertEqual(res["status"], "failed", decision)
+            self.assertIn("Observe", res["message"])
+            self.assertEqual(self.record()["status"], "pending")
+        self.assertEqual(self.pipeline_calls, [])
+        # Reject observe mein bhi chalta hai (kuch bhejna nahi).
+        self.assertEqual(self.decide("reject")["status"], "rejected")
+
+    def test_observe_dashboard_force_override_sends_and_logs(self):
+        self.make_draft()
+        self.write_window("observe")
+        res = self.decide(force_observe_override=True)
+        self.assertEqual(res["status"], "sent")
+        self.assertIn("--force-observe-override", self.pipeline_calls[0])
+        hist = " ".join(h.get("detail", "")
+                        for h in self.record()["history"])
+        self.assertIn("observe-override", hist)
+
+    def test_reply_mode_and_other_chat_window_do_not_block(self):
+        self.make_draft()
+        self.write_window("reply")
+        self.assertEqual(self.decide()["status"], "sent")
+
+    def test_corrupt_mode_is_observe_and_blocks(self):
+        self.make_draft()
+        self.write_window("Reply")  # typo/case = observe (fail-closed)
+        self.assertEqual(self.decide()["status"], "failed")
+        self.assertEqual(self.pipeline_calls, [])
 
 
 class LiveWindowTest(unittest.TestCase):
@@ -437,8 +486,10 @@ class LiveWindowTest(unittest.TestCase):
         def runner(argv):
             seen["argv"] = argv
             return 0, "{}", ""
-        ok, _ = aq.run_pipeline({"draft_bubbles": ["Hmm"]}, "10000000000",
-                                False, runner=runner, fast=True)
+        ok, _ = aq.run_pipeline(
+            {"draft_bubbles": ["Hmm"]}, "10000000000", False,
+            runner=runner, fast=True,
+            live_file=Path(self.tmp.name) / "no-live.json")
         self.assertTrue(ok)
         argv = seen["argv"]
         self.assertIn("--strict", argv)
@@ -628,6 +679,368 @@ class LiveWindowTest(unittest.TestCase):
             "--draft", "Ge").stdout)["id"]
         self.run_cli("approve", did)
         self.run_cli("send", did, "--dry-run", expect=1)
+
+class ObserveGuardAndFreshnessTest(unittest.TestCase):
+    """HIGH fixes 2/3/7: observe guard har raaste par, fail-closed
+    window, rowid freshness. Sab synthetic temp DB/window/fake
+    pipeline — asal chat/window kabhi nahi chhuta."""
+
+    ALI = "15550000009@s.whatsapp.net"
+    BILAL = "15550000011@s.whatsapp.net"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.root = root
+        self.live = root / "live-window.json"
+        self.db = root / "wacli.db"
+        conn = sqlite3.connect(self.db)
+        conn.executescript("""
+            CREATE TABLE chats (jid TEXT, name TEXT);
+            CREATE TABLE messages (chat_jid TEXT, msg_id TEXT,
+                ts INTEGER, from_me INTEGER, text TEXT,
+                reaction_to_id TEXT, edited INTEGER DEFAULT 0,
+                edited_ts INTEGER DEFAULT 0,
+                revoked INTEGER DEFAULT 0,
+                deleted_for_me INTEGER DEFAULT 0, deleted_at INTEGER,
+                payload_purged_at INTEGER);
+        """)
+        conn.execute("INSERT INTO chats VALUES (?,?)", (self.ALI, "Ali"))
+        conn.execute("INSERT INTO chats VALUES (?,?)",
+                     (self.BILAL, "Bilal"))
+        conn.commit(); conn.close()
+        self.marker = root / "pipeline-calls.jsonl"
+        fake = root / "fake-send.py"
+        fake.write_text(
+            "import json, os, sqlite3, sys, time\n"
+            "argv = sys.argv[1:]\n"
+            "open(os.environ['FAKE_MARKER'], 'a').write("
+            "json.dumps(argv) + '\\n')\n"
+            "to = argv[argv.index('--to') + 1]\n"
+            "bubbles = [argv[i+1] for i, a in enumerate(argv)"
+            " if a == '--message']\n"
+            "conn = sqlite3.connect(os.environ['WACLI_DB'])\n"
+            "for b in bubbles:\n"
+            "    conn.execute('INSERT INTO messages (chat_jid,msg_id,"
+            "ts,from_me,text) VALUES (?,?,?,?,?)',"
+            " (to, 'sent' + str(time.time_ns()), int(time.time()),"
+            " 1, b))\n"
+            "conn.commit(); conn.close()\n"
+            "print(json.dumps({'ok': True}))\n")
+        self.env = {**os.environ,
+                    "WACLI_APPROVAL_QUEUE": str(root / "q.jsonl"),
+                    "WACLI_TIERS_FILE": str(root / "tiers.json"),
+                    "WACLI_DB": str(self.db),
+                    "WACLI_LIVE_WINDOW_FILE": str(self.live),
+                    "WACLI_LIVE_SENT_LOG": str(root / "live-sent.jsonl"),
+                    "WACLI_ALERT_QUEUE": str(root / "alerts.jsonl"),
+                    "WHATSAPP_SEND_PY": str(fake),
+                    "FAKE_MARKER": str(self.marker)}
+        (root / "tiers.json").write_text(json.dumps(TIERS))
+        sys.path.insert(0, str(HERE))
+        import approval_queue as aq
+        self.aq = aq
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *argv, expect=0):
+        proc = subprocess.run([sys.executable, str(HELPER), *argv],
+                              capture_output=True, text=True, env=self.env)
+        self.assertEqual(proc.returncode, expect,
+                         f"{argv}\n{proc.stdout}\n{proc.stderr}")
+        return proc
+
+    def write_window(self, mode="observe", chat="Ali", jid=None, **over):
+        now = int(time.time())
+        data = {"chat_name": chat,
+                "chat_hash": self.aq.chat_key(jid or self.ALI),
+                "mode": mode, "started_at": now,
+                "expires_at": now + 600, "note": None, **over}
+        self.live.write_text(json.dumps(data, ensure_ascii=False))
+        return data
+
+    def add_msg(self, jid, msg_id, ts, from_me=0, text="hi", **cols):
+        conn = sqlite3.connect(self.db)
+        keys = ["chat_jid", "msg_id", "ts", "from_me", "text"] + list(cols)
+        conn.execute(
+            f"INSERT INTO messages ({','.join(keys)})"
+            f" VALUES ({','.join('?' * len(keys))})",
+            [jid, msg_id, ts, from_me, text] + list(cols.values()))
+        conn.commit(); conn.close()
+
+    def marker_calls(self):
+        if not self.marker.exists():
+            return []
+        return [json.loads(l) for l in
+                self.marker.read_text().splitlines() if l.strip()]
+
+    # ------------------------------------------------ fail-closed (3)
+    def test_fail_closed_mode_and_timestamps(self):
+        now = int(time.time())
+        base = {"chat_name": "Ali",
+                "chat_hash": self.aq.chat_key(self.ALI),
+                "started_at": now, "expires_at": now + 600}
+        for mode in (None, "", "Reply", "REPLY", "observ", "reply ",
+                     1, True, ["reply"]):
+            data = dict(base)
+            if mode is not None:
+                data["mode"] = mode
+            self.live.write_text(json.dumps(data))
+            win = self.aq.load_live_window(path=self.live)
+            self.assertIsNotNone(win, mode)
+            self.assertEqual(win["mode"], "observe", mode)
+        self.live.write_text(json.dumps({**base, "mode": "reply"}))
+        self.assertEqual(
+            self.aq.load_live_window(path=self.live)["mode"], "reply")
+        # started/expires missing/ghalat/future = window expire.
+        for over in ({"started_at": None}, {"started_at": "kal"},
+                     {"started_at": True}, {"started_at": 0},
+                     {"started_at": now + 3600},
+                     {"expires_at": None}, {"expires_at": "kal"},
+                     {"expires_at": 0}, {"chat_hash": ""},
+                     {"chat_hash": 123}):
+            data = {**base, "mode": "observe", **over}
+            if over.get("started_at") is None and "started_at" in over:
+                data.pop("started_at")
+            if over.get("expires_at") is None and "expires_at" in over:
+                data.pop("expires_at")
+            self.live.write_text(json.dumps(data))
+            self.assertIsNone(self.aq.load_live_window(path=self.live),
+                              over)
+        self.live.write_text("{corrupt")
+        self.assertIsNone(self.aq.load_live_window(path=self.live))
+
+    def test_expiry_clamp_240(self):
+        now = int(time.time())
+        # 10 saal ki expiry started+240min par clamp.
+        self.write_window(started_at=now,
+                          expires_at=now + 10 * 365 * 86400)
+        win = self.aq.load_live_window(path=self.live)
+        self.assertLessEqual(win["expires_at"], now + 240 * 60)
+        # Started 300min pehle, expiry mustaqbil mein: clamp ke baad
+        # guzar chuki hai — window hamesha on nahi rehti.
+        self.write_window(started_at=now - 300 * 60,
+                          expires_at=now + 3600)
+        self.assertIsNone(self.aq.load_live_window(path=self.live))
+
+    # ------------------------------------------- CLI guard raaste (2)
+    def test_cli_send_and_approve_send_blocked_force_logs(self):
+        now = int(time.time())
+        self.add_msg(self.ALI, "inc1", now - 60)
+        self.write_window("observe")
+        did = json.loads(self.run_cli(
+            "add", "--chat", "Ali", "--incoming", "hi",
+            "--msg-id", "inc1", "--draft", "Ge").stdout)["id"]
+        # approve --send blocked, kuch nahi gaya, draft approved raha.
+        proc = self.run_cli("approve", did, "--send", expect=1)
+        self.assertIn("observe", proc.stderr)
+        self.assertEqual(self.marker_calls(), [])
+        # send dry-run bhi blocked (halat wazeh rahe).
+        self.run_cli("send", did, "--dry-run", expect=1)
+        self.assertEqual(self.marker_calls(), [])
+        # Force sirf explicit flag se; log + JSON marker.
+        proc = self.run_cli("send", did, "--force-observe-override")
+        self.assertIn("observe-override", proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["observe_override"])
+        self.assertEqual(len(self.marker_calls()), 1)
+        self.assertIn("--force-observe-override",
+                      self.marker_calls()[0])
+
+    def test_to_override_to_observe_chat_blocked(self):
+        now = int(time.time())
+        self.add_msg(self.BILAL, "incb", now - 60)
+        self.write_window("observe")  # window Ali par hai
+        did = json.loads(self.run_cli(
+            "add", "--chat", "Bilal", "--incoming", "hi",
+            "--msg-id", "incb", "--draft", "Ge").stdout)["id"]
+        self.run_cli("approve", did)
+        # --to bare phone aur JID dono roop mein observe chat blocked.
+        for to in (self.ALI.split("@")[0], self.ALI):
+            proc = self.run_cli("send", did, "--to", to, expect=1)
+            self.assertIn("observe", proc.stderr)
+        self.assertEqual(self.marker_calls(), [])
+        # Doosri chat ko bhejna observe window se blocked nahi.
+        self.run_cli("send", did, "--dry-run")
+        self.assertEqual(len(self.marker_calls()), 1)
+
+    def test_run_pipeline_guard_last_line(self):
+        self.write_window("observe")
+        calls = []
+        ok, detail = self.aq.run_pipeline(
+            {"draft_bubbles": ["Ge"], "chat_name": "Ali"}, self.ALI,
+            False, runner=lambda a: calls.append(a) or (0, "{}", ""),
+            live_file=self.live)
+        self.assertFalse(ok)
+        self.assertIn("observe", detail)
+        self.assertEqual(calls, [])
+
+    # --------------------------------- live-reply synthetic e2e (2)
+    def test_live_reply_synthetic_e2e_observe_force_duplicate(self):
+        now = int(time.time())
+        self.add_msg(self.ALI, "inc1", now - 30)
+        self.write_window("reply")
+        proc = self.run_cli("live-reply", "--chat", "Ali",
+                            "--draft", "Ge", "--msg-id", "inc1")
+        out = json.loads(proc.stdout)
+        self.assertTrue(out["ok"]); self.assertTrue(out["verified"])
+        self.assertEqual(out["live_mode"], "reply")
+        self.assertEqual(len(self.marker_calls()), 1)
+        # Duplicate claim blocked.
+        self.run_cli("live-reply", "--chat", "Ali", "--draft", "Ge",
+                     "--msg-id", "inc1", expect=1)
+        # Observe: refuse, pipeline nahi chali.
+        self.add_msg(self.ALI, "inc2", now - 10)
+        self.write_window("observe")
+        proc = self.run_cli("live-reply", "--chat", "Ali",
+                            "--draft", "Ge", "--msg-id", "inc2",
+                            expect=1)
+        self.assertIn("observe", proc.stderr)
+        self.assertEqual(len(self.marker_calls()), 1)
+        # Force explicit: gaya, log + claim mein marker.
+        proc = self.run_cli("live-reply", "--chat", "Ali",
+                            "--draft", "Ge", "--msg-id", "inc2",
+                            "--force-observe-override")
+        out = json.loads(proc.stdout)
+        self.assertTrue(out["ok"]); self.assertTrue(out["observe_override"])
+        self.assertIn("observe-override", proc.stderr)
+        claim = Path(self.env["WACLI_LIVE_SENT_LOG"]).read_text()
+        self.assertIn("observe_override", claim)
+
+    def test_dashboard_listener_ignores_payload_force(self):
+        import importlib.util
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        now = int(time.time())
+        self.add_msg(self.ALI, "inc1", now - 60)
+        self.write_window("observe")
+        did = json.loads(self.run_cli(
+            "add", "--chat", "Ali", "--incoming", "hi",
+            "--msg-id", "inc1", "--draft", "Ge").stdout)["id"]
+        token = self.root / "token.txt"
+        token.write_text("test-token")
+        os.environ["DASHBOARD_TOKEN_FILE"] = str(token)
+        os.environ["DASHBOARD_LOG_FILE"] = str(self.root / "dash.log")
+        spec = importlib.util.spec_from_file_location(
+            "dash_listener", HERE / "dashboard-listener.py")
+        listener = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(listener)
+        real = listener.aq.apply_decision
+        seen_kwargs = {}
+        def wrapper(*a, **kw):
+            seen_kwargs.update(kw)
+            return real(*a, queue=Path(self.env["WACLI_APPROVAL_QUEUE"]),
+                        db=self.db, live_file=self.live,
+                        runner=lambda argv: (0, "{}", ""),
+                        verify_timeout=1, **kw)
+        listener.aq.apply_decision = wrapper
+        server = ThreadingHTTPServer(("127.0.0.1", 0), listener.Handler)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            body = json.dumps(
+                {"token": "test-token", "draft_id": did, "revision": 1,
+                 "decision": "approve",
+                 "force_observe_override": True}).encode()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_address[1]}/decision",
+                data=body, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                res = json.loads(resp.read())
+        finally:
+            server.shutdown(); server.server_close()
+            listener.aq.apply_decision = real  # shared module, restore
+        self.assertEqual(res["status"], "failed")
+        self.assertIn("Observe", res["message"])
+        self.assertFalse(seen_kwargs.get("force_observe_override"))
+
+    # ------------------------------------------------ freshness (7)
+    def fresh(self, msg_id="inc1", created=None, **inc):
+        rec = {"incoming": {"msg_id": msg_id, **inc},
+               "created_at": created or int(time.time())}
+        return self.aq.check_thread_freshness(
+            rec, self.ALI, db=self.db, require_msg_id=bool(msg_id))
+
+    def test_freshness_same_second_newer_and_own(self):
+        ts = int(time.time()) - 60
+        self.add_msg(self.ALI, "inc1", ts)
+        self.assertEqual(self.fresh(), (True, "fresh"))
+        self.add_msg(self.ALI, "inc2", ts)  # same second naya incoming
+        self.assertEqual(self.fresh(), (False, "newer_incoming"))
+
+    def test_freshness_same_second_own_reply(self):
+        ts = int(time.time()) - 60
+        self.add_msg(self.ALI, "inc1", ts)
+        self.add_msg(self.ALI, "own1", ts, from_me=1)
+        self.assertEqual(self.fresh(), (False, "own_reply"))
+
+    def test_freshness_backfill_old_ts_not_stale(self):
+        ts = int(time.time()) - 60
+        self.add_msg(self.ALI, "inc1", ts)
+        # Baad mein insert hua purana (backfill) message stale nahi.
+        self.add_msg(self.ALI, "old1", ts - 86400)
+        self.assertEqual(self.fresh(), (True, "fresh"))
+        # Reaction same second bhi stale nahi.
+        self.add_msg(self.ALI, "react1", ts, reaction_to_id="inc1")
+        self.assertEqual(self.fresh(), (True, "fresh"))
+
+    def test_freshness_edited_deleted_revoked(self):
+        now = int(time.time())
+        self.add_msg(self.ALI, "inc1", now - 60, edited=1,
+                     edited_ts=now - 30)
+        self.assertEqual(self.fresh(), (False, "incoming_edited"))
+        # Draft edit ke BAAD bana ho to edited version hi base hai.
+        rec = {"incoming": {"msg_id": "inc1"}, "created_at": now}
+        self.assertEqual(self.aq.check_thread_freshness(
+            rec, self.ALI, db=self.db), (True, "fresh"))
+        for cols in ({"revoked": 1}, {"deleted_for_me": 1},
+                     {"deleted_at": now}, {"payload_purged_at": now}):
+            conn = sqlite3.connect(self.db)
+            conn.execute("DELETE FROM messages")
+            conn.commit(); conn.close()
+            self.add_msg(self.ALI, "inc1", now - 60, **cols)
+            self.assertEqual(self.fresh(),
+                             (False, "incoming_deleted"), cols)
+        # Row gayab (delete/purge) bhi fail-closed.
+        conn = sqlite3.connect(self.db)
+        conn.execute("DELETE FROM messages"); conn.commit(); conn.close()
+        self.assertEqual(self.fresh(), (False, "msg_not_found"))
+
+    def test_freshness_incoming_rowid(self):
+        ts = int(time.time()) - 60
+        self.add_msg(self.ALI, "inc1", ts)
+        conn = sqlite3.connect(self.db)
+        rowid = conn.execute(
+            "SELECT rowid FROM messages WHERE msg_id='inc1'"
+        ).fetchone()[0]
+        conn.close()
+        rec = {"incoming": {"rowid": rowid}, "created_at": ts}
+        self.assertEqual(self.aq.check_thread_freshness(
+            rec, self.ALI, db=self.db), (True, "fresh"))
+        self.add_msg(self.ALI, "own1", ts, from_me=1)
+        self.assertEqual(self.aq.check_thread_freshness(
+            rec, self.ALI, db=self.db), (False, "own_reply"))
+
+    def test_live_failure_alert_field_names(self):
+        old = self.aq.ALERT_QUEUE
+        self.aq.ALERT_QUEUE = self.root / "alerts.jsonl"
+        self.addCleanup(setattr, self.aq, "ALERT_QUEUE", old)
+        self.aq._live_failure_alert(
+            "Ali", "pipeline fail",
+            window={"chat_name": "Ali", "mode": "observe",
+                    "note": "bas parho"}, msg_id="inc1")
+        alert = json.loads(
+            (self.root / "alerts.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(alert["type"], "live_failure")
+        self.assertEqual(alert["live_mode"], "observe")
+        self.assertTrue(alert["live"]); self.assertTrue(
+            alert["live_window_active"])
+        self.assertFalse(alert["seen_failed"])
+        self.assertIn("seen_receipts", alert)
+        self.assertIn("seen_latency_ms", alert)
+        self.assertEqual(alert["msg_id"], "inc1")
+
 
 if __name__ == "__main__":
     unittest.main()

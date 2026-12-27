@@ -75,6 +75,18 @@ start par typing 1.6-2.6s (total ~15s tak), continuous conversation
 0.7-1.2s pehla bubble, baad walay aur kam (total 3-6s target).
 `live-off` / expiry par sab purani halat par wapas. Window file
 live-window.json (0600) mein sirf chat naam + hash + expiry + note hai.
+Observe guard HAR send raaste par hai (live-reply, CLI approve/send
+--to override samet, dashboard decision, pipeline, whatsapp-send.py
+direct): observe window wali chat ko message nahi jata jab tak
+`--force-observe-override` na diya jaye (sirf owner ke kehne par;
+use honay par stderr/history/JSON mein log hota hai; dashboard
+payload se force kabhi nahi aata). Fail-closed: mode sirf exact
+`reply` ho to reply, warna (missing/typo/corrupt) observe;
+`started_at`/`expires_at` missing/ghalat ho to window expire samjho,
+expiry started_at+240min par clamp hai — window hamesha on nahi rehti.
+Freshness rowid-based hai jab msg_id/incoming rowid mile (same-second
+naya message/own reply bhi stale); incoming edit/delete/revoke ho
+gaya ho to bhi reply rukta hai.
 Dashboard-excluded chat (tiers entry `dashboard_excluded`, Close Contact)
 dashboard snapshot/decision mein kabhi nahi aati — main chat manage
 karta hai; queue record mehfooz rehta hai.
@@ -415,12 +427,29 @@ def redact(text: str, recipient: str) -> str:
 def run_pipeline(rec: dict, recipient: str, dry_run: bool,
                  runner=None, strict: bool = True,
                  timeout: int = SEND_TIMEOUT_SECS,
-                 fast: bool | str = False) -> tuple[bool, str]:
+                 fast: bool | str = False,
+                 force_observe_override: bool = False,
+                 live_file: Path | None = None) -> tuple[bool, str]:
     """Typing pipeline chalao. Strict default hai: seen/typing fail ho
     to message nahi jata (instant-send fingerprint se bachna hai).
-    Timeout par uncertain — retry kabhi nahi."""
+    Timeout par uncertain — retry kabhi nahi.
+
+    Observe guard aakhri line par bhi hai: recipient observe window
+    wali chat ho to pipeline chalti hi nahi (dry-run samet), jab tak
+    explicit force override na ho — wo whatsapp-send.py ko bhi
+    passthrough hota hai aur wahan bhi log hota hai."""
+    if observe_window_for(rec.get("chat_name") or "",
+                          rec.get("chat_hash") or "", recipient,
+                          live_file=live_file) is not None:
+        if not force_observe_override:
+            return False, ("observe mode hai — is chat ko message "
+                           "nahi bheja gaya (force sirf owner ke "
+                           "kehne par --force-observe-override se)")
+        log_observe_override("pipeline", rec.get("chat_name") or "")
     script = find_send_script()
     argv = [sys.executable, str(script), "--to", recipient, "--json"]
+    if force_observe_override:
+        argv.append("--force-observe-override")
     if strict:
         argv.append("--strict")
     if fast:
@@ -458,43 +487,100 @@ def check_thread_freshness(rec: dict, recipient_jid: str,
                            db: Path | None = None,
                            require_msg_id: bool = False) -> tuple[bool, str]:
     """Draft ab bhi relevant hai? owner khud reply kar chuka ho
-    (own_reply) ya draft ke incoming ke baad naya message aa gaya ho
-    (newer_incoming) to stale — send nahi hota.
+    (own_reply), naya message aa gaya ho (newer_incoming), ya jis
+    incoming par jawab hai wo edit/delete/revoke ho gaya ho
+    (incoming_edited/incoming_deleted) to stale — send nahi hota.
 
-    Base waqt: incoming msg_id ka ts (sab se exact; agent aakhri
-    incoming ka msg_id de), warna incoming.ts, warna draft created_at
-    (+5s grace). JID sirf memory mein hai, kahin log nahi hota.
-    Return: (fresh, reason); reason db_error ho to caller failed
-    return kare, stale nahi."""
+    Rowid-based jab mumkin ho: msg_id (ya incoming.rowid) mile to
+    base row ka rowid banta hai aur us ke BAAD insert honay wala
+    har non-reaction message (ts base se pehle na ho, taake backfill
+    purana message false-stale na kare) nazar aata hai — same-second
+    naya message/own reply bhi, jo ts> wali check miss kar deti thi.
+    msg_id/rowid na ho to purani ts fallback (incoming.ts, warna
+    draft created_at+5s grace); same-second hadd wahan rehti hai,
+    is liye agent aakhri incoming ka msg_id lazmi de.
+    Edit: draft banne ke baad edit hua ho (edited_ts>created_at) ya
+    edit waqt maloom na ho to rok; live-reply (require_msg_id) par
+    koi bhi edit rok hai kyunke alert preview purana ho sakta hai.
+    JID sirf memory mein hai, kahin log nahi hota.
+    Return: (fresh, reason); db_error par caller failed de, stale nahi."""
     db = db or DB
     inc = rec.get("incoming") or {}
+    if require_msg_id and not inc.get("msg_id"):
+        return False, "msg_id_missing"
     try:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         try:
-            base_ts = None
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(messages)")}
+            if not cols:
+                return False, "db_error"
+            extra = [c for c in ("edited", "edited_ts", "revoked",
+                                 "deleted_for_me", "deleted_at",
+                                 "payload_purged_at")
+                     if c in cols]
+            base_ts = base_rowid = None
             exclude_id = ""
-            if require_msg_id and not inc.get("msg_id"):
-                return False, "msg_id_missing"
+            base = None
             if inc.get("msg_id"):
-                row = conn.execute(
-                    "SELECT ts FROM messages WHERE chat_jid=? AND msg_id=?",
+                sel = "rowid, ts" + (", " + ", ".join(extra) if extra
+                                     else "")
+                base = conn.execute(
+                    f"SELECT {sel} FROM messages"
+                    " WHERE chat_jid=? AND msg_id=?",
                     (recipient_jid, inc["msg_id"])).fetchone()
-                if row:
-                    base_ts, exclude_id = int(row[0]), inc["msg_id"]
-                elif require_msg_id:
+                if base is None:
+                    # Row gayab = delete/purge bhi ho sakta hai;
+                    # fail-closed, purani ts fallback par mat giro.
                     return False, "msg_not_found"
+                base_rowid, base_ts = int(base[0]), int(base[1])
+                exclude_id = inc["msg_id"]
+                vals = dict(zip(extra, base[2:]))
+                if vals.get("revoked") or vals.get("deleted_for_me") \
+                        or vals.get("deleted_at") is not None \
+                        or vals.get("payload_purged_at") is not None:
+                    return False, "incoming_deleted"
+                if vals.get("edited"):
+                    edited_ts = vals.get("edited_ts") or 0
+                    created = int(rec.get("created_at") or 0)
+                    if require_msg_id or not edited_ts \
+                            or int(edited_ts) > created:
+                        return False, "incoming_edited"
+            elif inc.get("rowid") or inc.get("incoming_rowid"):
+                try:
+                    base_rowid = int(inc.get("rowid")
+                                     or inc.get("incoming_rowid"))
+                except (TypeError, ValueError):
+                    return False, "msg_not_found"
+                row = conn.execute(
+                    "SELECT ts, msg_id FROM messages"
+                    " WHERE chat_jid=? AND rowid=?",
+                    (recipient_jid, base_rowid)).fetchone()
+                if row is None:
+                    return False, "msg_not_found"
+                base_ts, exclude_id = int(row[0]), row[1]
             if base_ts is None and inc.get("ts"):
                 base_ts = int(inc["ts"])
             if base_ts is None:
                 base_ts = int(rec.get("created_at") or 0) + 5
-            row = conn.execute(
-                "SELECT from_me FROM messages WHERE chat_jid=? AND ts>?"
-                " AND reaction_to_id IS NULL AND msg_id!=?"
-                " ORDER BY ts ASC LIMIT 1",
-                (recipient_jid, base_ts, exclude_id)).fetchone()
+            reaction = (" AND reaction_to_id IS NULL"
+                        if "reaction_to_id" in cols else "")
+            if base_rowid is not None:
+                row = conn.execute(
+                    "SELECT from_me FROM messages WHERE chat_jid=?"
+                    " AND rowid>? AND ts>=? AND msg_id!=?"
+                    + reaction + " ORDER BY rowid ASC LIMIT 1",
+                    (recipient_jid, base_rowid, base_ts,
+                     exclude_id)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT from_me FROM messages WHERE chat_jid=?"
+                    " AND ts>? AND msg_id!=?"
+                    + reaction + " ORDER BY ts ASC, rowid ASC LIMIT 1",
+                    (recipient_jid, base_ts, exclude_id)).fetchone()
         finally:
             conn.close()
-    except sqlite3.Error:
+    except (sqlite3.Error, TypeError, ValueError):
         return False, "db_error"
     if row is None:
         return True, "fresh"
@@ -566,6 +652,14 @@ _MSG = {
     "failed_decision": "Decision samajh nahi aya, kuch nahi bheja gaya.",
     "dashboard_excluded": "Ye chat dashboard se alag hai, main chat "
                           "mein manage hoti hai. Kuch nahi bheja gaya.",
+    "observe_blocked": "Observe mode on hai (bas parhna hai), is liye "
+                       "message nahi bheja gaya. Draft pending hi hai; "
+                       "sambhalne ka keh kar reply mode karein to "
+                       "dobara approve karein.",
+    "stale_edited": "Jis message ka jawab tha wo edit ho gaya hai, "
+                    "is liye purana draft nahi bheja gaya.",
+    "stale_deleted": "Jis message ka jawab tha wo delete ho gaya hai, "
+                     "is liye purana draft nahi bheja gaya.",
 }
 
 
@@ -578,11 +672,18 @@ def apply_decision(draft_id: str, revision, decision: str,
                    bubbles=None, *, queue: Path = QUEUE,
                    db: Path | None = None, runner=None,
                    send_timeout: int = SEND_TIMEOUT_SECS,
-                   verify_timeout: int = VERIFY_TIMEOUT_SECS) -> dict:
+                   verify_timeout: int = VERIFY_TIMEOUT_SECS,
+                   force_observe_override: bool = False,
+                   live_file: Path | None = None) -> dict:
     """Dashboard decision execute karo — ek hi dafa, revision guard ke
     saath. Return contract: {ok, status, message (Roman Urdu),
     draft_id}; status: sent/rejected/stale/conflict/expired/failed/
-    not_found. (unauthorized listener token check par deta hai.)"""
+    not_found. (unauthorized listener token check par deta hai.)
+    Observe window wali chat par approve/edit_approve blocked hai
+    (draft pending rehta hai, decision consume nahi hota; reject
+    phir bhi chalta hai kyunke kuch bhejna nahi). Force override
+    sirf CLI `decision --force-observe-override` se aata hai —
+    dashboard listener payload se kabhi forward nahi karta."""
     db = db or DB
     if decision not in DECISIONS:
         return _decision_result("failed", draft_id, "failed_decision")
@@ -623,6 +724,14 @@ def apply_decision(draft_id: str, revision, decision: str,
             _scrub_terminal(rec)
             save_queue(queue, records)
             return _decision_result("rejected", draft_id, "rejected")
+        observe = observe_window_for(rec["chat_name"],
+                                     rec.get("chat_hash") or "",
+                                     live_file=live_file)
+        if observe is not None and not force_observe_override:
+            if dirty:
+                save_queue(queue, records)
+            return _decision_result("failed", draft_id,
+                                    "observe_blocked")
         if decision == "edit_approve":
             clean = validate_bubbles(bubbles)
             if clean is None:
@@ -646,6 +755,14 @@ def apply_decision(draft_id: str, revision, decision: str,
             if dirty:
                 save_queue(queue, records)
             return _decision_result("failed", draft_id, "failed_resolve")
+        if observe is None:
+            observe = observe_window_for(recipient=recipient,
+                                         live_file=live_file)
+            if observe is not None and not force_observe_override:
+                if dirty:
+                    save_queue(queue, records)
+                return _decision_result("failed", draft_id,
+                                        "observe_blocked")
         fresh, reason = check_thread_freshness(rec, recipient, db=db)
         if not fresh and reason == "db_error":
             if dirty:
@@ -660,7 +777,11 @@ def apply_decision(draft_id: str, revision, decision: str,
             save_queue(queue, records)
             return _decision_result(
                 "stale", draft_id,
-                "stale_own" if reason == "own_reply" else "stale_new")
+                {"own_reply": "stale_own",
+                 "incoming_edited": "stale_edited",
+                 "incoming_deleted": "stale_deleted",
+                 "msg_not_found": "stale_deleted"}.get(
+                     reason, "stale_new"))
         # Decision consume + sending mark pipeline se pehle:
         # repeat decision ab conflict dega, double-send nahi hoga.
         if decision == "edit_approve":
@@ -670,13 +791,20 @@ def apply_decision(draft_id: str, revision, decision: str,
         rec["status"] = "sending"
         rec["decision"] = {"revision": revision, "decision": decision,
                            "ts": now_ts()}
-        _event(rec, "send_started", "dashboard strict")
+        _event(rec, "send_started",
+               "dashboard strict" + (" observe-override"
+                                     if observe is not None else ""))
         save_queue(queue, records)
         snapshot = json.loads(json.dumps(rec))
         send_start = now_ts()
-    ok, detail = run_pipeline(snapshot, recipient, dry_run=False,
-                              runner=runner, strict=True,
-                              timeout=send_timeout)
+    if observe is not None:
+        log_observe_override("dashboard-decision",
+                             snapshot.get("chat_name") or "")
+    ok, detail = run_pipeline(
+        snapshot, recipient, dry_run=False, runner=runner, strict=True,
+        timeout=send_timeout,
+        force_observe_override=force_observe_override,
+        live_file=live_file)
     verified = ok and verify_sent(recipient, snapshot["draft_bubbles"],
                                   send_start, db=db,
                                   timeout=verify_timeout)
@@ -745,6 +873,7 @@ def cmd_add(args) -> int:
                 "count": args.count,
                 "time_pkt": args.time_pkt or None,
                 "msg_id": args.msg_id or None,
+                "rowid": args.incoming_rowid or None,
                 "ts": args.incoming_ts or None,
             },
             "draft_bubbles": bubbles,
@@ -862,11 +991,13 @@ def cmd_approve(args) -> int:
     print(json.dumps({"id": args.id, "status": "approved"}, ensure_ascii=False))
     if args.send:
         return _send(args.id, args.to, args.dry_run,
-                     strict=not args.no_strict)
+                     strict=not args.no_strict,
+                     force_observe_override=args.force_observe_override)
     return 0
 
 
-def _send(rid: str, to: str, dry_run: bool, strict: bool = True) -> int:
+def _send(rid: str, to: str, dry_run: bool, strict: bool = True,
+          force_observe_override: bool = False) -> int:
     with queue_lock(QUEUE):
         records = load_queue(QUEUE)
         expire_stale(records)
@@ -881,6 +1012,18 @@ def _send(rid: str, to: str, dry_run: bool, strict: bool = True) -> int:
         # sirf ms leti hai, latency par asar nahi.
         recipient = to or resolve_recipient(
             snapshot["chat_name"], snapshot.get("chat_hash") or "")
+        # Observe guard: draft chat, chat_hash aur --to recipient
+        # teenon check — override se observe chat ko nahi ja sakta.
+        # Block par draft approved hi rehta hai (stale nahi hota).
+        observe = observe_window_for(snapshot["chat_name"],
+                                     snapshot.get("chat_hash") or "",
+                                     recipient)
+        if observe is not None and not force_observe_override:
+            raise SystemExit(
+                "observe mode hai — is chat ko message nahi bheja "
+                "gaya, draft approved hi hai. owner sambhalne ko "
+                "kahe to live-mode reply karo; force sirf owner ke "
+                "kehne par --force-observe-override se.")
         fresh, reason = check_thread_freshness(snapshot, recipient)
         if not fresh:
             if reason == "db_error":
@@ -897,12 +1040,22 @@ def _send(rid: str, to: str, dry_run: bool, strict: bool = True) -> int:
         # Dry-run asal status nahi badalta.
         if not dry_run:
             rec["status"] = "sending"
-            _event(rec, "send_started", "strict" if strict else "no-strict")
+            _event(rec, "send_started",
+                   ("strict" if strict else "no-strict")
+                   + (" observe-override" if observe is not None
+                      else ""))
             save_queue(QUEUE, records)
-    ok, detail = run_pipeline(snapshot, recipient, dry_run, strict=strict)
+    if observe is not None:
+        log_observe_override("cli-send", snapshot["chat_name"])
+    ok, detail = run_pipeline(
+        snapshot, recipient, dry_run, strict=strict,
+        force_observe_override=force_observe_override)
     if dry_run:
         print(json.dumps({"id": rid, "status": "approved", "dry_run": True,
-                          "ok": ok, "pipeline": detail}, ensure_ascii=False))
+                          "ok": ok, "pipeline": detail,
+                          **({"observe_override": True}
+                             if observe is not None else {})},
+                         ensure_ascii=False))
         return 0 if ok else 1
     with queue_lock(QUEUE):
         records = load_queue(QUEUE)
@@ -913,48 +1066,121 @@ def _send(rid: str, to: str, dry_run: bool, strict: bool = True) -> int:
             _scrub_terminal(rec)
         save_queue(QUEUE, records)
     print(json.dumps({"id": rid, "status": rec["status"],
-                      **({"detail": detail} if not ok else {})},
+                      **({"detail": detail} if not ok else {}),
+                      **({"observe_override": True}
+                         if observe is not None else {})},
                      ensure_ascii=False))
     return 0 if ok else 1
 
 
 def cmd_send(args) -> int:
-    return _send(args.id, args.to, args.dry_run, strict=not args.no_strict)
+    return _send(args.id, args.to, args.dry_run, strict=not args.no_strict,
+                 force_observe_override=args.force_observe_override)
 
 
 def cmd_decision(args) -> int:
     """Dashboard decision ka CLI roop (listener yehi function call
     karta hai; token check listener par hota hai)."""
-    res = apply_decision(args.id, args.revision, args.decision,
-                         bubbles=args.draft or None)
+    res = apply_decision(
+        args.id, args.revision, args.decision,
+        bubbles=args.draft or None,
+        force_observe_override=args.force_observe_override)
     print(json.dumps(res, ensure_ascii=False))
     return 0 if res["ok"] else 1
 
 
 # ------------------------------------------------------- live window
 
-def load_live_window(now: float | None = None) -> dict | None:
+def _valid_epoch(value) -> float | None:
+    """Epoch sirf asal number ho (bool/string/NaN/inf nahi)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    if value != value or value in (float("inf"), float("-inf")) \
+            or value <= 0:
+        return None
+    return value
+
+
+def load_live_window(now: float | None = None,
+                     path: Path | None = None) -> dict | None:
+    """Live window parho — fail-closed har shak par.
+
+    Mode sirf exact `reply` ho to reply; missing/typo/corrupt/case
+    farq sab observe (bas parho, jawab band). `started_at` ya
+    `expires_at` missing/ghalat ho to window expire samjho (None) —
+    kharab file window ko hamesha on nahi rakh sakti. Expiry
+    started_at+240min par clamp hai; started_at mustaqbil mein
+    (60s skew se zyada) ho to bhi corrupt samajh kar expire."""
     now = time.time() if now is None else now
     try:
-        data = json.loads(LIVE_FILE.read_text(encoding="utf-8"))
+        data = json.loads((path or LIVE_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or not data.get("chat_hash"):
+    if not isinstance(data, dict):
         return None
-    try:
-        expires = float(data.get("expires_at") or 0)
-        started = float(data.get("started_at") or 0)
-    except (TypeError, ValueError):
-        return None  # kharab file crash na kare, window off samjho
-    # Expiry clamp: window zyada se zyada 240 minute ki ho sakti hai.
-    cap = (started + 240 * 60) if started else (now + 240 * 60)
-    data["expires_at"] = min(expires, cap, now + 240 * 60)
+    if not isinstance(data.get("chat_hash"), str) \
+            or not data["chat_hash"].strip():
+        return None
+    started = _valid_epoch(data.get("started_at"))
+    expires = _valid_epoch(data.get("expires_at"))
+    if started is None or expires is None or started > now + 60:
+        return None  # kharab/adhoori file: window expire, crash nahi
+    data["started_at"] = started
+    data["expires_at"] = min(expires, started + 240 * 60)
     if data["expires_at"] <= now:
         return None
-    # Purani file (mode nahi) reply thi; ghalat value bhi reply.
-    if data.get("mode") not in ("observe", "reply"):
-        data["mode"] = "reply"
+    if data.get("mode") != "reply":
+        data["mode"] = "observe"
     return data
+
+
+def _recipient_chat_key(recipient: str) -> str:
+    """Recipient (JID ya bare phone) ka chat_hash. Bare phone ko
+    phone-JID bana kar hash karo taake --to override observe guard
+    se na nikal sakay; naam ho to khaali (naam match alag hota hai)."""
+    r = (recipient or "").strip()
+    if not r:
+        return ""
+    if "@" in r:
+        return chat_key(r)
+    digits = "".join(c for c in r if c.isdigit())
+    if digits and all(c.isdigit() or c in "+- ()" for c in r) \
+            and len(digits) >= 7:
+        return chat_key(digits + "@s.whatsapp.net")
+    return ""
+
+
+def observe_window_for(chat_name: str = "", chat_hash: str = "",
+                       recipient: str = "",
+                       live_file: Path | None = None,
+                       now: float | None = None) -> dict | None:
+    """Agar ye chat observe window mein hai to window dict, warna
+    None. Match teenon se: recipient hash (--to override pakarta
+    hai), draft chat_hash, exact chat naam (LID/alias recipient par
+    bhi naam match rokta hai — fail-closed; redirect test ho to
+    explicit force flag hai). Sirf ek chhoti file read hai, send
+    latency par asar nahi."""
+    window = load_live_window(now=now, path=live_file)
+    if window is None or window.get("mode") != "observe":
+        return None
+    if chat_hash and chat_hash == window.get("chat_hash"):
+        return window
+    if recipient and _recipient_chat_key(recipient) \
+            == window.get("chat_hash"):
+        return window
+    if chat_name and window.get("chat_name") \
+            and _norm(chat_name) == _norm(str(window["chat_name"])):
+        return window
+    return None
+
+
+def log_observe_override(route: str, chat_name: str = "") -> None:
+    """Force override ka audit log (stderr; number/JID kabhi nahi)."""
+    print(f"WARNING observe-override: route={route} "
+          f"chat={chat_name or '-'} --force-observe-override use hua "
+          "(sirf owner ke kehne par hona chahiye)",
+          file=sys.stderr, flush=True)
 
 
 def _write_live_window(data: dict) -> None:
@@ -965,17 +1191,36 @@ def _write_live_window(data: dict) -> None:
     os.replace(tmp, LIVE_FILE)
 
 
-def _live_failure_alert(chat_name: str, reason: str) -> None:
+def _live_failure_alert(chat_name: str, reason: str,
+                        window: dict | None = None,
+                        msg_id: str | None = None) -> None:
     """Live reply/seen failure main chat tak pohanchay (hook wake).
-    Sirf chat naam + wajah, message content/number kabhi nahi."""
+    Sirf chat naam + wajah, message content/number kabhi nahi.
+    Field naam listener alert walay hi hain (`live_mode`,
+    `seen_failed`, `live_window_active`, ...) taake hook/agent ek
+    hi shape parhay; type `live_observe` sirf listener ka hai,
+    yahan `live_failure` rehta hai."""
+    window = window if window is not None else load_live_window()
+    live = bool(window and _norm(str(window.get("chat_name") or ""))
+                == _norm(chat_name))
     try:
         ALERT_QUEUE.parent.mkdir(parents=True, exist_ok=True)
         with open(ALERT_QUEUE, "a", encoding="utf-8") as f:
             f.write(json.dumps({
                 "type": "live_failure", "ts": now_ts(),
+                "time_pkt": None,
                 "sender": chat_name, "preview": reason,
-                "previews": [reason], "count": 1, "seen": False,
+                "previews": [reason], "quoted": None,
+                "count": 1, "seen": False,
                 "group": None, "reasons": ["live_failure"],
+                "mention": False, "quote_reply": False,
+                "msg_id": msg_id,
+                "live": live, "live_window_active": live,
+                "live_mode": window.get("mode") if live else None,
+                "own_replied": False,
+                "live_note": window.get("note") if live else None,
+                "seen_failed": False, "seen_receipts": None,
+                "seen_latency_ms": None, "incoming_ts": None,
                 "alert_text": f"Live reply fail: {chat_name} — {reason}",
             }, ensure_ascii=False) + "\n")
         os.chmod(ALERT_QUEUE, 0o600)
@@ -983,7 +1228,8 @@ def _live_failure_alert(chat_name: str, reason: str) -> None:
         pass
 
 
-def _claim_live_reply(chat_hash: str, msg_id: str) -> bool:
+def _claim_live_reply(chat_hash: str, msg_id: str,
+                      observe_override: bool = False) -> bool:
     """Dedupe: ek incoming msg-id par ek hi live reply. Claim pipeline
     se pehle lock mein likha jata hai; repeat/retry ruk jata hai.
     File IO ms mein hai, latency nahi barhti."""
@@ -1009,7 +1255,9 @@ def _claim_live_reply(chat_hash: str, msg_id: str) -> bool:
                    and e.get("msg_id") == msg_id for e in entries):
                 return False
             entries.append({"chat_hash": chat_hash, "msg_id": msg_id,
-                            "ts": now_ts(), "status": "sending"})
+                            "ts": now_ts(), "status": "sending",
+                            **({"observe_override": True}
+                               if observe_override else {})})
             tmp = LIVE_SENT_LOG.with_suffix(".jsonl.tmp")
             with open(tmp, "w", encoding="utf-8") as f:
                 for e in entries:
@@ -1048,20 +1296,27 @@ def live_mode_for(recipient_jid: str, msg_id: str,
     try:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         try:
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(messages)")}
+            reaction = (" AND reaction_to_id IS NULL"
+                        if "reaction_to_id" in cols else "")
             row = conn.execute(
-                "SELECT ts FROM messages WHERE chat_jid=? AND msg_id=?",
+                "SELECT rowid, ts FROM messages"
+                " WHERE chat_jid=? AND msg_id=?",
                 (recipient_jid, msg_id)).fetchone()
             if not row:
                 return "start", "incoming_ts_na_mila"
-            inc_ts = int(row[0])
+            inc_rowid, inc_ts = int(row[0]), int(row[1])
+            # Rowid order: same-second pehle wala own reply bhi
+            # exchange mein gina jaye (ts< usay miss kar deta tha).
             own = conn.execute(
                 "SELECT MAX(ts) FROM messages WHERE chat_jid=? "
-                "AND from_me=1 AND ts<? AND reaction_to_id IS NULL",
-                (recipient_jid, inc_ts)).fetchone()[0]
+                "AND from_me=1 AND rowid<? AND ts<=?" + reaction,
+                (recipient_jid, inc_rowid, inc_ts)).fetchone()[0]
             prev_inc = conn.execute(
                 "SELECT MAX(ts) FROM messages WHERE chat_jid=? "
-                "AND from_me=0 AND ts<? AND reaction_to_id IS NULL",
-                (recipient_jid, inc_ts)).fetchone()[0]
+                "AND from_me=0 AND rowid<? AND ts<=?" + reaction,
+                (recipient_jid, inc_rowid, inc_ts)).fetchone()[0]
         finally:
             conn.close()
     except sqlite3.Error:
@@ -1108,6 +1363,7 @@ def cmd_live_on(args) -> int:
     _write_live_window(data)
     print(json.dumps({"live": True, "chat": args.chat,
                       "tier": res["tier"], "mode": args.mode,
+                      "live_mode": args.mode,
                       "minutes": args.minutes,
                       "expires_at": data["expires_at"],
                       **({"warning": warning} if warning else {})},
@@ -1127,7 +1383,7 @@ def cmd_live_mode(args) -> int:
         data["note"] = args.note or None
     _write_live_window(data)
     print(json.dumps({"live": True, "chat": data.get("chat_name"),
-                      "mode": args.mode,
+                      "mode": args.mode, "live_mode": args.mode,
                       "seconds_left": int(data["expires_at"] - time.time())},
                      ensure_ascii=False))
     return 0
@@ -1155,6 +1411,7 @@ def cmd_live_status(args) -> int:
         return 0
     print(json.dumps({"live": True, "chat": data.get("chat_name"),
                       "mode": data.get("mode"),
+                      "live_mode": data.get("mode"),
                       "note": data.get("note"),
                       "seconds_left": int(data["expires_at"] - time.time())},
                      ensure_ascii=False))
@@ -1174,10 +1431,12 @@ def cmd_live_reply(args) -> int:
     if chat_key(recipient) != data.get("chat_hash"):
         raise SystemExit("live window is chat ke liye nahi hai — "
                          "kuch nahi bheja")
-    if data.get("mode") == "observe":
+    observe = data.get("mode") != "reply"  # fail-closed
+    if observe and not args.force_observe_override:
         # Observe = bas parho. Jawab tab hi jab owner 'sambhal lo'
         # keh kar live-mode reply kar de; dry-run bhi refuse taake
-        # halat hamesha wazeh rahe.
+        # halat hamesha wazeh rahe. Force flag sirf owner ke
+        # explicit kehne par, aur log hota hai.
         raise SystemExit("observe mode hai — live-reply band hai, kuch "
                          "nahi bheja. owner sambhalne ko kahe to pehle "
                          "`live-mode reply` chalao.")
@@ -1194,12 +1453,17 @@ def cmd_live_reply(args) -> int:
     mode, mode_reason = (args.mode, "override") if args.mode != "auto" \
         else live_mode_for(recipient, args.msg_id)
     if not args.dry_run and not _claim_live_reply(
-            data["chat_hash"], args.msg_id):
+            data["chat_hash"], args.msg_id,
+            observe_override=observe):
         raise SystemExit("duplicate live reply roka gaya — is incoming "
                          "par reply pehle ja chuka/claim ho chuka hai")
-    rec = {"draft_bubbles": bubbles}
-    ok, detail = run_pipeline(rec, recipient, args.dry_run,
-                              strict=True, fast=mode)
+    if observe:
+        log_observe_override("live-reply", args.chat)
+    rec = {"draft_bubbles": bubbles, "chat_name": args.chat,
+           "chat_hash": data.get("chat_hash") or ""}
+    ok, detail = run_pipeline(
+        rec, recipient, args.dry_run, strict=True, fast=mode,
+        force_observe_override=args.force_observe_override)
     verified = False
     if ok and not args.dry_run:
         verified = verify_sent(recipient, bubbles, int(t0))
@@ -1207,8 +1471,11 @@ def cmd_live_reply(args) -> int:
         _finish_live_reply(data["chat_hash"], args.msg_id, ok)
         if not ok:
             _live_failure_alert(args.chat,
-                                "pipeline fail, thread check karein")
+                                "pipeline fail, thread check karein",
+                                window=data, msg_id=args.msg_id)
     print(json.dumps({"ok": ok, "verified": verified, "mode": mode,
+                      "live_mode": data.get("mode"),
+                      **({"observe_override": True} if observe else {}),
                       "mode_reason": mode_reason,
                       "latency_ms": int((time.time() - t0) * 1000),
                       "detail": detail[-200:] if not ok else ""},
@@ -1256,6 +1523,9 @@ def main(argv=None) -> int:
                    help="aakhri incoming message id (freshness check ke liye)")
     a.add_argument("--incoming-ts", type=int, default=0,
                    help="aakhri incoming ka epoch ts (freshness check)")
+    a.add_argument("--incoming-rowid", type=int, default=0,
+                   help="aakhri incoming ka DB rowid (same-second "
+                        "freshness; msg-id ke saath sab se pakka)")
     a.add_argument("--note", default="", help="dashboard note (optional)")
     a.add_argument("--draft", action="append", required=True,
                    help="draft bubble; multiple bubbles ke liye repeat karo")
@@ -1297,6 +1567,9 @@ def main(argv=None) -> int:
     ap.add_argument("--to", default="",
                     help="recipient phone/JID sirf is send ke liye "
                          "(queue mein record nahi hota)")
+    ap.add_argument("--force-observe-override", action="store_true",
+                    help="observe window wali chat ko bhi bhejo "
+                         "(SIRF owner khud kahe to; log hota hai)")
     ap.set_defaults(fn=cmd_approve)
 
     s = sub.add_parser("send", help="approved draft typing pipeline se bhejo")
@@ -1307,6 +1580,9 @@ def main(argv=None) -> int:
     s.add_argument("--to", default="",
                    help="recipient phone/JID sirf is send ke liye "
                         "(queue mein record nahi hota)")
+    s.add_argument("--force-observe-override", action="store_true",
+                   help="observe window wali chat ko bhi bhejo "
+                        "(SIRF owner khud kahe to; log hota hai)")
     s.set_defaults(fn=cmd_send)
 
     d = sub.add_parser("decision", help="dashboard decision execute karo")
@@ -1315,6 +1591,10 @@ def main(argv=None) -> int:
     d.add_argument("--decision", required=True, choices=DECISIONS)
     d.add_argument("--draft", action="append", default=[],
                    help="edit_approve ke naye bubbles; repeat karo")
+    d.add_argument("--force-observe-override", action="store_true",
+                   help="observe window wali chat ko bhi bhejo "
+                        "(SIRF owner khud kahe to; dashboard se "
+                        "ye flag kabhi nahi aata, log hota hai)")
     d.set_defaults(fn=cmd_decision)
 
     lo = sub.add_parser("live-on",
@@ -1356,6 +1636,10 @@ def main(argv=None) -> int:
                     choices=("auto", "start", "continuous"),
                     help="adaptive delay mode; auto = system khud pehchane")
     lr.add_argument("--dry-run", action="store_true")
+    lr.add_argument("--force-observe-override", action="store_true",
+                    help="observe mode mein bhi bhejo (SIRF owner "
+                         "khud kahe to; aam raasta live-mode reply "
+                         "hai; log hota hai)")
     lr.set_defaults(fn=cmd_live_reply)
 
     ex = sub.add_parser("expire", help="stale pending/approved drafts expire karo")

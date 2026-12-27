@@ -12,7 +12,12 @@ nahi aata, is liye real-time alert do hisson mein hai:
    backlog alert nahi hota, duplicate nahi aata.
 2. **Muse hook `whatsapp-message-alert`** (tool hook, code nahi) —
    `hook-queue-check.sh` har 5 second queue check karta hai; naya alert ho
-   to agent jaag kar main chat mein Roman Urdu alert deta hai.
+   to agent jaag kar main chat mein Roman Urdu alert deta hai. Deployed
+   hook ka source of truth yahi folder hai: script
+   `hook-queue-check.sh`, prompt `hook-prompt.txt` (pehli line
+   `HOOK_PROMPT_VERSION:` marker). Watchdog cron har 5 minute deployed
+   script/prompt ko in files se compare kar ke drift report karta hai;
+   hook badlo to pehle ye files badlo, phir deployed hook sync karo.
 
 Rules: alert only, kisi ko auto-reply nahi (Close Contact ko bhi nahi), chat
 seen nahi hoti.
@@ -106,10 +111,15 @@ event par listener foran jaagta hai (purana 0.5s poll khatam), scan
 mein live message milte hi seen sab se pehle, seedha daemon delegate
 socket par (subprocess spawn nahi; socket na mile to subprocess
 fallback). Daemon mein mark-read send-queue/pacer bypass karta hai.
-Measured: DB insert se seen socket tak 0.61ms (synthetic), Own Secondary par
-socket roundtrip median 0.77ms. WhatsApp network se sender ke phone
-tak blue ticks ka waqt hamaray control mein nahi. Adaptive delay:
-start total 15s tak, continuous total 3-6s (detail approval README).
+**Seen asal faida hai:** listener agent wake ka intezar kiye baghair
+seen bhejta hai — production median ~174ms, range 163-471ms. ~1ms
+wala number sirf pehle-se-read case hai jahan seen bhejna hi nahi
+para; wo asal seen latency nahi hai. WhatsApp network se sender ke
+phone tak blue ticks ka waqt hamaray control mein nahi. Adaptive
+delay (target, guarantee nahi): conversation start total 15s tak
+mumkin hai; continuous ka target 3-6s hai lekin pipeline akeli
+~5.1s hai aur hook wake 0-5s (ausatan 2.5s) + agent waqt mila kar
+end-to-end aksar 3-6s se upar jata hai (detail approval README).
 Live alert seen par kabhi cancel nahi hota — listener ka apna seen
 ho ya owner ka phone seen, alert queue hota hai (2026-12-28 audit
 fix: pehle 12 live seen mein sirf 1 alert pohancha tha). Scan ke waqt
@@ -122,3 +132,51 @@ agent context update kare. Mode observe (default) mein har incoming
 expiry/`live-off` par khatam, aam 45/15s debounce waisa hi rehta hai.
 receipts=0 aam tor par matlab chat pehle se read thi (phone seen).
 Env: `WACLI_LIVE_WINDOW_FILE`, `WACLI_BIN`, `WACLI_DELEGATE_SOCKET`.
+
+## Alert/seen reliability (2026-12-28 HIGH fixes)
+
+**Seen non-blocking:** seen alag worker thread mein jata hai (scan ke
+pre-pass mein enqueue, burst mein latest message tak ek hi job
+coalesce), socket timeout 8s se 2s (`WACLI_SEEN_TIMEOUT_SECS`). Flush
+sirf 300ms grace (`WACLI_SEEN_GRACE_MS`) result ka wait karta hai;
+warna alert `seen_pending: true` ke saath foran jata hai aur failure
+baad mein `seen_failed` follow-up alert se pohanchti hai. 500-row
+scan cap hit ho to foran dobara scan hota hai.
+
+**receipts=0 verify:** DB read-state message ko cover kare to phone
+seen pehle tha — success (`seen_verified: true`), failure nahi. Cover
+na ho to worker ek foran retry karta hai, phir `seen_failed: true`
+alert mein jata hai aur seen retry queue (state file mein chat hash +
+msg_id, number/JID kabhi nahi) mein par jata hai: backoff 30s se
+600s tak, expiry 30 minute (`WACLI_SEEN_RETRY_EXPIRY_SECS`), retry
+sirf tab jab live window ab bhi usi chat ki ho (disconnect ke baad
+connected hotay hi seen ho jata hai; window switch par ghalat chat
+ko seen nahi jata).
+
+**Alert payload:** har alert mein deterministic `alert_id` (dedupe),
+`type`/`kind` (`message`/`live_observe`/`seen_failed`/
+`session_revoked`), `mode` + `live_mode` (observe/reply),
+`seen_failed`, `seen_pending`, `seen_verified` pakkay fields hain.
+
+**Queue durability:** listener append queue lock (`queue.jsonl.lock`
+flock, hook ke saath shared) ke andar ek hi `write()` mein hota hai;
+crash ki partial line agli append par newline se alag ho jati hai,
+corrupt line listener/hook dono tolerate karte hain, aur crash ke
+baad re-flush `alert_id` dedupe se duplicate nahi daalta. Hook ack
+wake ke **baad** karta hai: wake fail ho to alert queue mein rehta
+hai aur agli poll dobara wake karti hai (wahi `alert_id`, agent
+duplicate pehchan le); offset corrupt ho ya queue truncate ho gayi ho
+to offset 0 se parha jata hai — queued alert skip kabhi nahi, ack
+shuda ids dedupe ho jate hain. Wake ke darmiyan aya naya alert ack
+ke baad tail mein mehfooz rehta hai. 50 se zyada alerts par pehle 50
+full, baqi `more` count + `more_summary` (sender/preview/time/ids)
+mein jate hain, content drop nahi hota. Corrupt lines
+`corrupt_lines` count ke saath wake hoti hain.
+
+**Heartbeat + singleton:** listener har loop par
+`alerts/listener-heartbeat.json` (`WACLI_ALERT_HEARTBEAT`) mein
+timestamp/pid/watermark likhta hai (watchdog atak gaya listener
+pehchan sakay) aur `alerts/listener.lock` (`WACLI_ALERT_LOCK`) par
+flock singleton rakhta hai — doosra instance exit kar jata hai
+(`--once` bhi, daemon chal raha ho to). Hook queue path
+`WACLI_ALERT_QUEUE` env se badla ja sakta hai (tests ke liye).

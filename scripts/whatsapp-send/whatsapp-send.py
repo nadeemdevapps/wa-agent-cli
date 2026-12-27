@@ -14,6 +14,18 @@ taake sequence insaan jaisa lage:
 Ye auto-reply NAHI hai. Sirf tab chalao jab owner reply bhejne ka kahe —
 personal chats (Close Contact samait) mein bhi yehi rule hai.
 
+Observe guard (direct raasta bhi): live window file
+(`$WACLI_LIVE_WINDOW_FILE`, warna whatsapp-agent/live-window.json
+relative) parhi jati hai; observe mode mein window wali chat ko
+(--to/--presence-to JID ya bare phone, ya --to exact chat naam)
+message nahi jata jab tak `--force-observe-override` na ho (sirf
+owner ke kehne par; stderr + JSON mein log). Fail-closed: mode
+sirf exact `reply` ho to reply warna observe; started_at/expires_at
+missing/ghalat ho to window expire; expiry started+240min clamp.
+Window file hi na mile to guard lag nahi sakta (approval_queue wala
+guard phir bhi har approval raaste par hai) — is liye direct send
+hamesha approval/live raaste se behtar hai.
+
 Examples:
   whatsapp-send.py --to 1234567890 --message "ok ge" --message "kal bata deta hu"
   printf 'pehla bubble\\ndoosra bubble\\n' | whatsapp-send.py --to 1234567890 --stdin-lines
@@ -37,6 +49,7 @@ Notes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -71,6 +84,84 @@ def find_wacli() -> str:
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand.resolve())
     return "wacli"
+
+
+def _chat_key(jid: str) -> str:
+    return hashlib.sha256(jid.encode()).hexdigest()[:16]
+
+
+def _recipient_key(recipient: str) -> str:
+    r = (recipient or "").strip()
+    if "@" in r:
+        return _chat_key(r)
+    digits = "".join(c for c in r if c.isdigit())
+    if digits and len(digits) >= 7 and all(
+            c.isdigit() or c in "+- ()" for c in r):
+        return _chat_key(digits + "@s.whatsapp.net")
+    return ""
+
+
+def live_window_path() -> Path | None:
+    env = os.environ.get("WACLI_LIVE_WINDOW_FILE")
+    if env:
+        return Path(env)
+    here = Path(__file__).resolve().parent  # scripts/whatsapp-send/
+    for cand in (here / ".." / ".." / ".." / "live-window.json",
+                 here / ".." / "whatsapp-approval" / "live-window.json",
+                 here / "live-window.json"):
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def load_live_window(path: Path | None = None,
+                     now: float | None = None) -> dict | None:
+    """approval_queue.load_live_window jaisi fail-closed parsing
+    (standalone script hai, is liye chhoti copy; dono sync rakho)."""
+    now = time.time() if now is None else now
+    path = path or live_window_path()
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(
+            data.get("chat_hash"), str) or not data["chat_hash"].strip():
+        return None
+    def epoch(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        v = float(v)
+        return v if v > 0 and v == v and abs(v) != float("inf") else None
+    started, expires = epoch(data.get("started_at")), epoch(
+        data.get("expires_at"))
+    if started is None or expires is None or started > now + 60:
+        return None
+    data["expires_at"] = min(expires, started + 240 * 60)
+    if data["expires_at"] <= now:
+        return None
+    if data.get("mode") != "reply":
+        data["mode"] = "observe"
+    return data
+
+
+def observe_blocked(to: str, presence_to: str = "",
+                    path: Path | None = None,
+                    now: float | None = None) -> dict | None:
+    """Observe window wali chat ko send hai to window, warna None."""
+    window = load_live_window(path=path, now=now)
+    if window is None or window.get("mode") != "observe":
+        return None
+    for recip in (to, presence_to):
+        if recip and _recipient_key(recip) == window.get("chat_hash"):
+            return window
+    name = " ".join((to or "").casefold().split())
+    win_name = " ".join(str(window.get("chat_name") or "")
+                        .casefold().split())
+    if name and win_name and name == win_name:
+        return window
+    return None
 
 
 @dataclass
@@ -248,6 +339,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="wacli send post-send-wait passthrough (live: 0)")
     p.add_argument("--strict", action="store_true",
                    help="seen/typing fail ho to message mat bhejo")
+    p.add_argument("--force-observe-override", action="store_true",
+                   help="observe window wali chat ko bhi bhejo "
+                        "(SIRF owner khud kahe to; log hota hai)")
     p.add_argument("--dry-run", action="store_true",
                    help="commands aur durations print karo, kuch bhejo mat")
     p.add_argument("--json", action="store_true", help="aakhir mein JSON summary")
@@ -261,6 +355,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.stdin_lines:
         bubbles += [ln.rstrip("\n") for ln in sys.stdin if ln.strip()]
     bubbles = [b for b in bubbles if b.strip()]
+    # Observe guard pipeline se pehle (dry-run samet): window wali
+    # chat ko kuch nahi jata jab tak explicit force na ho.
+    observe = observe_blocked(args.to, args.presence_to)
+    if observe is not None and not args.force_observe_override:
+        print("observe mode hai — is chat ko message nahi bheja gaya. "
+              "owner sambhalne ko kahe to pehle live-mode reply karo; "
+              "force sirf owner ke kehne par "
+              "--force-observe-override se.", file=sys.stderr)
+        if args.json:
+            print(json.dumps({"ok": False, "dry_run": args.dry_run,
+                              "bubbles": len(bubbles), "steps": [],
+                              "live_mode": "observe",
+                              "observe_blocked": True}))
+        return 1
+    if observe is not None:
+        print("WARNING observe-override: route=whatsapp-send-direct "
+              "--force-observe-override use hua (sirf owner ke "
+              "kehne par hona chahiye)", file=sys.stderr)
     if not bubbles:
         p.error("kam az kam ek --message (ya --stdin-lines) chahiye")
     if args.min_typing < 0 or args.max_typing < args.min_typing or args.chars_per_sec <= 0:
@@ -290,6 +402,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps({
             "ok": ok, "dry_run": args.dry_run, "bubbles": len(bubbles),
+            **({"live_mode": "observe", "observe_override": True}
+               if observe is not None else {}),
             "steps": [{"step": r.step, "ok": r.ok,
                        "latency_ms": r.latency_ms,
                        **({"id": r.message_id} if r.message_id else {})}
