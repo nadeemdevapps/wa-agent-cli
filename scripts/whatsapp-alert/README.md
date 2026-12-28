@@ -12,12 +12,21 @@ nahi aata, is liye real-time alert do hisson mein hai:
    backlog alert nahi hota, duplicate nahi aata.
 2. **an agent hook (e.g. `whatsapp-message-alert`)** (tool hook, code nahi) —
    `hook-queue-check.sh` har 5 second queue check karta hai; naya alert ho
-   to agent jaag kar main chat mein Roman Urdu alert deta hai. Deployed
-   hook ka source of truth yahi folder hai: script
-   `hook-queue-check.sh`, prompt `hook-prompt.txt` (pehli line
-   `HOOK_PROMPT_VERSION:` marker). Watchdog cron har 5 minute deployed
-   script/prompt ko in files se compare kar ke drift report karta hai;
-   hook badlo to pehle ye files badlo, phir deployed hook sync karo.
+   to agent jaagta hai. Routing (2026-12-28): routine drafts/alerts ek
+   dedicated side chat mein jate hain jahan owner "bhej do / edit /
+   reject" kehta hai; ek important contact hamesha main chat mein
+   manage hota hai, us ka kuch side chat mein nahi jata; urgent items
+   (session revoke, live failure) bhi main chat mein. Deployed hook ka
+   prompt personal hota hai (asli naam/chat ids ke saath), is liye repo
+   mein sirf generic template hai: `hook-prompt.txt` (pehli line
+   `HOOK_PROMPT_VERSION:` marker, placeholders `<SIDE_CHAT_ID>`,
+   `<MAIN_CHAT_ID>`, `<IMPORTANT_CONTACT>` waghera apni setup se badlo).
+   Watchdog cron har 5 minute deployed script ka sha256 is folder ki
+   script se aur deployed prompt ka sirf marker version template ke
+   marker se compare kar ke drift report karta hai — prompt lafz-ba-lafz
+   kabhi match nahi hoga kyun ke deployed personal hai aur template
+   generic. Hook rules badlo to template aur deployed prompt dono ka
+   marker saath badlo.
 
 Rules: alert only, kisi ko auto-reply nahi (close contact ko bhi nahi), chat
 seen nahi hoti.
