@@ -133,13 +133,7 @@ def build_snapshot(queue: Path = aq.QUEUE) -> dict:
         "counts": counts,
         "drafts": drafts,
         "pending": pending_items,
-        "decisions_pending": [{
-            "id": "wacli-ci-deadcode",
-            "title": "wacli-call CI deadcode lint red hai — kya karna hai?",
-            "options": ["Test-only parser fix kar ke push karo",
-                        "Doctor command banao",
-                        "Abhi rehne do, baad mein dekhenge"],
-        }],
+        "decisions_pending": [],
         "summary": {
             "text": (f"{counts['pending']} drafts approval ke liye pending hain "
                      f"({counts['approval_only']} approval lazmi, {counts['draft']} aam). "
