@@ -1,6 +1,6 @@
 # WhatsApp send — typing indicator pipeline
 
-Jab Muse owner ki taraf se WhatsApp reply bheje to seedha
+Jab the agent owner ki taraf se WhatsApp reply bheje to seedha
 `wacli send text` NAHI chalana — ye wrapper chalana hai, taake sequence
 insaan jaisa lage:
 
@@ -12,7 +12,7 @@ seen (mark-read --receipts) -> chhota pause -> typing indicator
 Multiple bubbles hon to har bubble se pehle alag typing indicator aata hai.
 
 **Ye auto-reply nahi hai.** Sirf tab chalao jab owner reply bhejne ka kahe —
-personal chats (Close Contact samait) mein bhi yehi rule hai. Alert listener is
+personal chats (close contacts samait) mein bhi yehi rule hai. Alert listener is
 se bilkul alag hai, wo kabhi reply nahi bhejta.
 
 ## Use

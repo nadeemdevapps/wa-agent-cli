@@ -32,7 +32,8 @@
 set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 
-QUEUE="${WACLI_ALERT_QUEUE:-$HOME/workspace/whatsapp-agent/alerts/queue.jsonl}"
+STATE_DIR="${WHATSAPP_AGENT_STATE_DIR:-$HOME/.local/state/whatsapp-agent}"
+QUEUE="${WACLI_ALERT_QUEUE:-$STATE_DIR/alerts/queue.jsonl}"
 OFFSET_FILE="$HATCH_HOOK_STATE_DIR/queue-offset"
 PENDING_FILE="$HATCH_HOOK_STATE_DIR/queue-pending.json"
 DECISION_FILE="$HATCH_HOOK_STATE_DIR/.decision.json"

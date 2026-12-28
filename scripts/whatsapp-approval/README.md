@@ -37,8 +37,9 @@ message khud purani baat ka hawala na de.
 
 ## Contact tiers — `tiers.json`
 
-Owner ke setup mein `~/workspace/whatsapp-agent/tiers.json`
-(example: `tiers.example.json`). Number/JID kabhi nahi — chat sirf
+`tiers.json` state dir mein rakho (`$WHATSAPP_AGENT_STATE_DIR`,
+default `~/.local/state/whatsapp-agent`; example:
+`tiers.example.json` copy kar ke exact saved naam edit karo). Number/JID kabhi nahi — chat sirf
 exact saved naam ya `chat_hash` (`sha256(jid)[:16]`, listener wala
 hash) se pehchani jati hai. Match **exact** hai: partial/substring
 naam match nahi hota, aur generic rishta-alfaaz (`Bhai`, `Mama`,
@@ -66,7 +67,7 @@ Ek line = ek draft record (JSONL, file mode 0600, lock + atomic rewrite):
 
 ```json
 {"id": "aq-sqm3r9", "status": "pending", "tier": "draft",
- "tier_reason": "default", "chat_name": "Ali", "sender": "Ali",
+ "tier_reason": "default", "chat_name": "Friend One", "sender": "Friend One",
  "group": null, "chat_hash": null,
  "incoming": {"previews": ["kal milte hain?"], "quoted": null,
               "count": 1, "time_pkt": "19:02 PKT", "msg_id": "..."},
@@ -97,7 +98,7 @@ redact ho jata hai.
 
 ```bash
 approval_queue.py tier --chat "Close Contact"            # tier + rules
-approval_queue.py add --chat "Ali" --incoming "kal milte hain?" \
+approval_queue.py add --chat "Friend One" --incoming "kal milte hain?" \
     --draft "Theek hai" --draft "kal bata deta hu" # pending draft
 approval_queue.py list                             # pending drafts
 approval_queue.py show aq-xxxxxx
@@ -110,16 +111,15 @@ approval_queue.py expire                           # stale drafts expire
 ```
 
 Env: `WACLI_APPROVAL_QUEUE`, `WACLI_TIERS_FILE`, `WACLI_DB`,
-`WHATSAPP_SEND_PY`. Live copy `~/workspace/whatsapp-agent/` mein hai
-(`approval_queue.py`, `tiers.json`, `approval-queue.jsonl`); fork copy
-`scripts/whatsapp-approval/` mein — dono ek hi code hain, badlo to dono
-sync rakho (alert listener ki tarah). Send pipeline **strict default**
+`WHATSAPP_SEND_PY`, `WHATSAPP_AGENT_STATE_DIR`. State (tiers, queue,
+live window) state dir mein rehta hai, repo mein kabhi commit nahi
+hota. Send pipeline **strict default**
 hai (`whatsapp-send.py --strict`): seen/typing fail ho to message
 nahi jata; `--no-strict` sirf owner khud kahe to.
 
-## Dashboard Space backend (2026-12-27)
+## Dashboard decision backend (2026-12-27)
 
-Dashboard Space queue ka mirror + decision inbox hai;
+Dashboard UI queue ka mirror + decision inbox hai;
 `approval-queue.jsonl` hi single source of truth rehti hai.
 
 - `dashboard_snapshot.py` — stdout par JSON snapshot (pending drafts,
@@ -151,10 +151,9 @@ Dashboard Space queue ka mirror + decision inbox hai;
   Restart: `systemctl restart dashboard-listener.service`; log
   `logs/dashboard-listener.log` (sirf draft id, decision, status,
   latency — content/number/JID kabhi nahi).
-- Live copies `~/workspace/whatsapp-agent/` mein hain
-  (`dashboard-listener.py`, `dashboard_snapshot.py`, unit, install
-  script); fork copies yahan — badlo to dono sync rakho. Token, live
-  `tiers.json`, queue, contacts kabhi commit nahi hote.
+- Token, live `tiers.json`, queue aur contacts state dir mein
+  rehte hain, kabhi commit nahi hote. Dashboard UI is repo mein
+  nahi hai; listener sirf decision endpoint hai.
 
 ## Hook prompt template (main chat agent ke liye)
 
@@ -202,7 +201,7 @@ cd scripts/whatsapp-approval && python3 -m unittest test_approval_queue -v
 
 Simulated queue/tiers + fake recipient/db + fake pipeline (51 tests:
 exact-naam tier resolution, group sender-name, unknown/business,
-self/Own Secondary guard, generic alias, alert_only refusal,
+self/own-secondary guard, generic alias, alert_only refusal,
 add/edit/approve/dry-run, bina-approve send refusal, reject scrub,
 expiry, stuck-sending recovery, list, permissions, recipient resolve
 duplicate/hash, dashboard decision approve/strict/verify, repeat
@@ -222,7 +221,7 @@ Window mode default **observe** hai: seen foran + har incoming par
 `live-mode reply`, "bas parho" kahe to `live-mode observe` — ek
 command, expiry/note qaim, seen raasta waisa hi.
 Abhi live mode sirf tiers entry `live_allowed: true` wali chat
-(Close Contact) ke liye hai; doosri chat/group/self/alert_only par `--force`
+(close contact) ke liye hai; doosri chat/group/self/alert_only par `--force`
 lazmi hai (test number par test bhi `--force` se). Window switch par
 warning milti hai, tier output mein echo hota hai. Window hi owner ki
 authorisation hai: draft/approval nahi. `live-reply` fail-closed hai:
@@ -250,13 +249,13 @@ bubble ke baad nonblocking, send `--post-send-wait 0`. **Seen
 asal faida hai:** listener agent wake ka intezar kiye baghair seen
 bhejta hai — production median ~174ms, range 163-471ms; ~1ms wala
 number sirf pehle-se-read case hai jahan seen bhejna hi nahi para,
-asal seen latency nahi. Own Secondary test 2026-12-28 latency fix ke baad:
+asal seen latency nahi. Own-secondary test 2026-12-28 latency fix ke baad:
 continuous 1 bubble 0.97s, 2 bubbles 1.82s, start 1 bubble 2.46s
 (pehle 3.79s / 6.0s / 4.12s).
 
 Dashboard-excluded chat (tiers `dashboard_excluded: true`, Close Contact)
 dashboard snapshot/counts/pending aur dashboard decision mein kabhi
-nahi aati — Muse khud main chat mein manage karta hai; queue record
+nahi aati — the agent khud main chat mein manage karta hai; queue record
 mehfooz rehta hai. Kharab live file crash nahi karti, expiry 240
 minute par clamp hai. Window file `live-window.json` (0600) mein sirf
 chat naam + hash + tier + mode + expiry + note hai.

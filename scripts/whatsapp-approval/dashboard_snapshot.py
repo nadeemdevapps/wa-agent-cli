@@ -34,7 +34,7 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 import approval_queue as aq  # noqa: E402
 
-PKT = ZoneInfo("Asia/Karachi")
+PKT = ZoneInfo(os.environ.get("WACLI_TIMEZONE", "Asia/Karachi"))
 CONNECTED_STATE = Path(os.environ.get(
     "WACLI_CONNECTED_STATE",
     os.path.expanduser("~/.local/state/wacli/CONNECTED_STATE")))

@@ -15,7 +15,7 @@ Flow (simple pehle):
        alert_only    : sirf alert, draft nahi (groups, unknown/business
                        sender, owner ke apne numbers). Yehi default hai.
   3. Draft is queue file (JSONL) mein pending record banta hai. owner
-     main chat ya dashboard Space mein approve/edit/reject karta hai;
+     main chat ya dashboard UI mein approve/edit/reject karta hai;
      approve par STRICT typing pipeline (`whatsapp-send.py --strict`:
      seen -> typing -> send -> paused; seen/typing fail = send nahi)
      se bheja jata hai. Bina approval kuch NAHI jata — auto-reply nahi.
@@ -47,7 +47,7 @@ pari na rahe.
 
 Examples:
   approval_queue.py tier --chat "Close Contact"
-  approval_queue.py add --chat "Ali" --incoming "kal milte hain?" \
+  approval_queue.py add --chat "Friend One" --incoming "kal milte hain?" \
       --draft "Theek hai" --draft "kal bata deta hu"
   approval_queue.py list
   approval_queue.py approve aq-abc123 --send
@@ -58,7 +58,7 @@ Examples:
 Live handling window (2026-12-28): owner kisi chat ki handling window
 de to `live-on --chat X --minutes N [--note "..."]` chalao. Abhi live
 mode sirf us chat ke liye hai jis ki tiers entry mein `live_allowed`
-true ho (Close Contact); doosri chat/group/self/alert_only par `--force`
+true ho (close contact); doosri chat/group/self/alert_only par `--force`
 lazmi hai. Listener us chat par zero-debounce + foran seen karta hai.
 
 Mode (default `observe` — owner aksar pehle bas parhwata hai, phir
@@ -113,25 +113,22 @@ import time
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
+# State (queue/tiers/live window) script ke saath rakho agar wahan
+# tiers.json maujood hai (deployed copy), warna shared state dir mein:
+# $WHATSAPP_AGENT_STATE_DIR ya ~/.local/state/whatsapp-agent. Har path
+# apne env var se bhi badla ja sakta hai (neeche dekho).
+STATE_DIR = Path(os.environ.get(
+    "WHATSAPP_AGENT_STATE_DIR",
+    str(BASE) if (BASE / "tiers.json").exists()
+    else os.path.expanduser("~/.local/state/whatsapp-agent")))
 QUEUE = Path(os.environ.get(
-    "WACLI_APPROVAL_QUEUE",
-    # Live copy whatsapp-agent/ mein hai; fork copy scripts/whatsapp-approval/
-    # mein — dono jagah queue whatsapp-agent/approval-queue.jsonl par rakho
-    # agar wo folder maujood ho, warna helper ke saath.
-    str(BASE / "approval-queue.jsonl")
-    if (BASE / "tiers.json").exists() or BASE.name == "whatsapp-agent"
-    else str(BASE / ".." / ".." / ".." / "approval-queue.jsonl")))
+    "WACLI_APPROVAL_QUEUE", str(STATE_DIR / "approval-queue.jsonl")))
 TIERS_FILE = Path(os.environ.get(
-    "WACLI_TIERS_FILE",
-    str(BASE / "tiers.json") if (BASE / "tiers.json").exists()
-    else str(BASE / ".." / ".." / ".." / "tiers.json")))
+    "WACLI_TIERS_FILE", str(STATE_DIR / "tiers.json")))
 DB = Path(os.environ.get(
     "WACLI_DB", os.path.expanduser("~/.local/state/wacli/wacli.db")))
 LIVE_FILE = Path(os.environ.get(
-    "WACLI_LIVE_WINDOW_FILE",
-    str(BASE / "live-window.json")
-    if (BASE / "tiers.json").exists() or BASE.name == "whatsapp-agent"
-    else str(BASE / ".." / ".." / ".." / "live-window.json")))
+    "WACLI_LIVE_WINDOW_FILE", str(STATE_DIR / "live-window.json")))
 
 TIERS = ("approval_only", "draft", "alert_only")
 STATUSES = ("pending", "approved", "sending", "sent", "rejected",
@@ -140,13 +137,12 @@ STATUSES = ("pending", "approved", "sending", "sent", "rejected",
 # bhejna risky hai, is liye expiry par draft khud expire ho jata hai.
 DEFAULT_TTL_HOURS = {"approval_only": 6.0, "draft": 12.0, "alert_only": 0.0}
 # Generic rishta-alfaaz alias ke tor par kabhi match nahi hote; exact
-# saved naam (masalan "Dilawar Bhai") phir bhi match hota hai kyunke
+# saved naam (masalan "Neighbour Bhai") phir bhi match hota hai kyunke
 # poora naam generic nahi hai.
 GENERIC_ALIASES = {"bhai", "mama", "ammi", "abu", "papa", "behen"}
-# owner ke apne numbers: hard guard, tiers.json mein entry ho ya na ho
-# draft kabhi nahi banta. Baaki own numbers tiers.json mein
-# {"tier": "alert_only", "self": true} entry se add hote hain.
-SELF_NAMES = {"prime", "prime 🪼"}
+# Own numbers: tiers.json mein {"tier": "alert_only", "self": true}
+# entry se configure hote hain; koi personal naam default nahi hai.
+SELF_NAMES = set()  # own numbers tiers.json mein self:true se configure karo
 STUCK_SENDING_SECS = 600       # sending is se purana = failed/uncertain
 SEND_TIMEOUT_SECS = 240        # poora pipeline cap; timeout = uncertain
 VERIFY_TIMEOUT_SECS = 30       # sent bubbles thread mein confirm karna
@@ -171,10 +167,7 @@ LIVE_PROFILES = {
 LIVE_SENT_LOG = Path(os.environ.get(
     "WACLI_LIVE_SENT_LOG", str(LIVE_FILE.parent / "live-sent-log.jsonl")))
 ALERT_QUEUE = Path(os.environ.get(
-    "WACLI_ALERT_QUEUE",
-    str(BASE / "alerts" / "queue.jsonl")
-    if (BASE / "tiers.json").exists() or BASE.name == "whatsapp-agent"
-    else str(BASE / ".." / ".." / ".." / "alerts" / "queue.jsonl")))
+    "WACLI_ALERT_QUEUE", str(STATE_DIR / "alerts" / "queue.jsonl")))
 
 
 def now_ts() -> int:
@@ -201,7 +194,7 @@ def _norm(s: str) -> str:
 
 def _exact_match(candidate: str, name: str) -> bool:
     """Sirf exact saved-naam match (normalize kar ke). Substring ya
-    whole-word partial match nahi — 'Sister' alias 'Sister 💕' se match
+    whole-word partial match nahi — 'Family Member' alias 'Family Member 💕' se match
     nahi karega; saved naam badle to tiers.json update karo."""
     c, n = _norm(candidate), _norm(name)
     return bool(c) and c == n and c not in GENERIC_ALIASES
@@ -213,7 +206,7 @@ def resolve_tier(tiers: dict, chat_name: str, sender: str = "",
     hard guard > exact naam entry > unknown sender > default.
 
     Group check naam match se PEHLE hai: group mein sender ka naam
-    Close Contact/Sister jaisa ho tab bhi alert_only. DM mein tier chat ke
+    close contacts jaisa ho tab bhi alert_only. DM mein tier chat ke
     saved naam se banta hai; sender sirf tab dekha jata hai jab chat
     naam unknown ho (display-name impersonation se bachne ke liye)."""
     for c in tiers.get("contacts", []):
@@ -257,7 +250,7 @@ def contact_entry(tiers: dict, chat_name: str,
 
 def is_dashboard_excluded(chat_name: str, chat_hash: str = "",
                           tiers: dict | None = None) -> bool:
-    """Dashboard se alag chat (Close Contact): main chat manage karta hai."""
+    """Dashboard se alag chat (close contact): main chat manage karta hai."""
     entry = contact_entry(tiers or load_tiers(), chat_name, chat_hash)
     return bool(entry and entry.get("dashboard_excluded"))
 
@@ -1344,7 +1337,7 @@ def cmd_live_on(args) -> int:
                        chat_hash=chat_key(recipient))
     entry = contact_entry(tiers, args.chat, chat_key(recipient))
     live_allowed = bool(entry and entry.get("live_allowed"))
-    # Abhi live mode sirf live_allowed chat (Close Contact) ke liye hai.
+    # Abhi live mode sirf live_allowed chat (close contact) ke liye hai.
     # Doosri chat/group/self/alert_only par --force lazmi (test number
     # par test bhi --force se hoga taake galti se na lage).
     if not args.force and (is_group or not live_allowed

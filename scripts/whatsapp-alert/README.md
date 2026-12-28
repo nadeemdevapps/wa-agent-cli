@@ -10,7 +10,7 @@ nahi aata, is liye real-time alert do hisson mein hai:
    ke aam messages bhi ignore, sirf @mention/quote-reply par alert
    (neeche dekho). Watermark state file mein rehta hai, purana
    backlog alert nahi hota, duplicate nahi aata.
-2. **Muse hook `whatsapp-message-alert`** (tool hook, code nahi) —
+2. **an agent hook (e.g. `whatsapp-message-alert`)** (tool hook, code nahi) —
    `hook-queue-check.sh` har 5 second queue check karta hai; naya alert ho
    to agent jaag kar main chat mein Roman Urdu alert deta hai. Deployed
    hook ka source of truth yahi folder hai: script
@@ -19,19 +19,26 @@ nahi aata, is liye real-time alert do hisson mein hai:
    script/prompt ko in files se compare kar ke drift report karta hai;
    hook badlo to pehle ye files badlo, phir deployed hook sync karo.
 
-Rules: alert only, kisi ko auto-reply nahi (Close Contact ko bhi nahi), chat
+Rules: alert only, kisi ko auto-reply nahi (close contact ko bhi nahi), chat
 seen nahi hoti.
 
-Install: `install-alert-listener.sh` (unit copy + enable + start).
-VM restart/replacement ke baad watchdog cron yehi script dobara chalata
-hai agar service band mile. Paths owner ke setup ke mutabiq hain
-(`~/workspace/whatsapp-agent/`), env vars se badle ja sakte hain
-(`WACLI_DB`, `WACLI_ALERT_QUEUE`, `WACLI_ALERT_STATE`, `WACLI_ALERT_LOG`).
+Install: `install-alert-listener.sh` (unit render + enable + start;
+idempotent, kisi bhi clone path par chalta hai, root/sudo chahiye).
+State `$WHATSAPP_AGENT_STATE_DIR` mein rehta hai (default
+`~/.local/state/whatsapp-agent`); owner settings
+`$WHATSAPP_AGENT_STATE_DIR/whatsapp-agent.env` mein rakho (systemd
+EnvironmentFile syntax), maslan
+`WACLI_ALERT_IMPORTANT_NAMES=Close Contact,Family Member` — apne
+important contacts ke exact saved naam khud set karo, default khaali
+hai. Baqi paths env vars se badle ja sakte hain (`WACLI_DB`,
+`WACLI_ALERT_QUEUE`, `WACLI_ALERT_STATE`, `WACLI_ALERT_LOG`,
+`WACLI_BIN`).
 
-## Debounce (2026-12-24, owner approved)
+## Debounce (2026-12-24, owner-approved)
 
-Alert foran nahi jata: aam chat 45s, important contact (Close Contact, naam
-`🫠`/`Close Contact` se pehchani jati hai, number kabhi record nahi) 15s.
+Alert foran nahi jata: aam chat 45s, important contacts
+(`WACLI_ALERT_IMPORTANT_NAMES` mein owner ke diye exact saved naam;
+default khaali, number kabhi record nahi) 15s.
 Naya message timer reset karta hai, pehle message se max 2 minute cap,
 ek chat ke kai messages ek batched alert mein jate hain. Window mein
 owner khud reply kar de ya message seen kar le to alert bilkul cancel.
@@ -95,7 +102,7 @@ dono tareeqay, batch/reply-cancel/seen-cancel, session dedupe/reset).
 owner kisi chat ki handling window de to `approval_queue.py live-on
 --chat X --minutes N [--note "..."]` se `live-window.json` (0600, sirf
 chat naam + hash + tier + expiry + note; number/JID kabhi nahi) banta
-hai. Abhi live mode sirf `live_allowed` chat (Close Contact) ke liye hai,
+hai. Abhi live mode sirf `live_allowed` chat (close contact) ke liye hai,
 baqi par `--force` lazmi. Us chat ke incoming par debounce zero hai:
 listener message DB mein aate hi seen
 (`chats mark-read --receipts --through-message-id <id>`) bhej kar
@@ -104,7 +111,7 @@ listener message DB mein aate hi seen
 daalta hai. Flush par chat-hash match lazmi hai — window switch ho
 jaye to pehli chat ko ghalat seen/note nahi jata. Message pending ho
 phir live-on ho to deadline foran recompute hoti hai. Kharab live
-file listener nahi girati, expiry 240 minute clamp hai. Wajah: Muse
+file listener nahi girati, expiry 240 minute clamp hai. Wajah: the agent
 hook ka minimum poll 5 second hai, agent wake us se tez mumkin nahi —
 seen listener khud karta hai. Seen path (2026-12-28): inotify DB/WAL
 event par listener foran jaagta hai (purana 0.5s poll khatam), scan

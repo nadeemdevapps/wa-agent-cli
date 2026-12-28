@@ -146,7 +146,7 @@ Do hisse hain:
 2. **Hook** (`hook-queue-check.sh`) — har 5 second queue check karta hai,
    naya alert ho to agent jaag kar chat mein alert deta hai.
 
-Rules (2026-12-24, owner approved):
+Rules (2026-12-24, owner-approved):
 
 - **Debounce:** aam chat 45s, important contact 15s. Naya message timer
   reset, pehle message se max 2 minute cap, kai messages ek batched alert.
@@ -194,7 +194,7 @@ Rules (2026-12-24, owner approved):
 
 ## 5. Typing indicator pipeline — `scripts/whatsapp-send/`
 
-Jab Muse owner ki taraf se reply bheje to seedha `send text` nahi —
+Jab the agent owner ki taraf se reply bheje to seedha `send text` nahi —
 `whatsapp-send.py` wrapper chalata hai taake sequence insaan jaisa lage:
 **seen (`chats mark-read --receipts`) → chhota pause → typing indicator
 (`presence typing`) → message lambai ke hisaab se wait → `send text` →
@@ -211,7 +211,7 @@ scripts/whatsapp-send/whatsapp-send.py --to 1234567890 \
 ```
 
 - **Auto-reply nahi hai** — sirf jab owner reply bhejne ka kahe, personal
-  chats (Close Contact samait) mein bhi yehi rule. Alert listener is se alag hai.
+  chats (close contacts samait) mein bhi yehi rule. Alert listener is se alag hai.
 - Typing duration: `1.2s + lambai/12 chars-per-sec`, ±20% jitter, **12s
   cap** (`--min-typing`/`--max-typing`/`--chars-per-sec`). 8s se lamba ho
   to indicator refresh. Seen ke baad ~1s pause, bubbles ke darmiyan ~0.7s.
@@ -226,7 +226,7 @@ scripts/whatsapp-send/whatsapp-send.py --to 1234567890 \
   user-info, 2 network round-trip) har presence/send par karta tha —
   har step 0.5-1.2s. Ab warmup 15 minute cache hota hai (failures cache
   nahi hotay), presence send-queue bypass karti hai, aur live pipeline
-  mein paused `--paused-nonblocking` se detached jata hai. Own Secondary par
+  mein paused `--paused-nonblocking` se detached jata hai. test number par
   continuous 1 bubble pipeline 3.79s -> 0.97s, 2 bubbles 6.0s -> 1.82s.
   Daemon `--presence-mode quiet` mein hai (online nahi dikhta);
   typing delegation code mein block nahi, lekin recipient ko typing dikhna
@@ -247,7 +247,7 @@ karta hai, approve par hi typing pipeline (section 5) se jata hai.
   sakta. Draft wake honay wala main-chat agent banata hai (hook prompt
   mein flow likha hai); script sirf tiers, queue aur status sambhalta hai.
 - **Contact tiers (`tiers.json`, number/JID kabhi nahi — naam/alias ya
-  `chat_hash` se match):** `approval_only` (Close Contact/Sister/family —
+  `chat_hash` se match):** `approval_only` (close contacts/family —
   draft ban sakta hai lekin har reply par explicit approval, serious/
   emotional par draft bhi owner ki hidayat ke baghair nahi, TTL 6h),
   `draft` (default DM — alert + draft, approve/edit/reject, TTL 12h),

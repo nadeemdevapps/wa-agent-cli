@@ -77,7 +77,7 @@ class ListenerTest(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
-    def add(self, chat=GROUP, chat_name="Test Group", sender="Ali",
+    def add(self, chat=GROUP, chat_name="Test Group", sender="Friend One",
             text="hello", from_me=0, quoted_msg_id=None,
             quoted_sender_jid=None, display_text=None, mentions=None,
             ts=None):
@@ -182,14 +182,14 @@ class ListenerTest(unittest.TestCase):
         self.assertEqual(self.queue(), [])
 
     def test_dm_still_alerts(self):
-        self.add(chat=OTHER, chat_name="Ali", text="dm hello")
+        self.add(chat=OTHER, chat_name="Friend One", text="dm hello")
         self.assertEqual(self.scan_flush(), 1)
         self.assertIsNone(self.queue()[0]["group"])
 
     def test_own_identity_fallback_from_messages(self):
         os.remove(listener.SESSION_DB)
         listener._reset_own_cache()
-        self.add(chat=OTHER, chat_name="Ali", text="mera dm", from_me=1)
+        self.add(chat=OTHER, chat_name="Friend One", text="mera dm", from_me=1)
         self.add(text="@15550000001 mention", mentions=[OWN_PN])
         self.assertEqual(self.scan_flush(), 1)
         self.assertTrue(self.queue()[0]["mention"])
@@ -199,7 +199,7 @@ class ListenerTest(unittest.TestCase):
     def write_live(self, chat=OTHER, expires=NOW + 1800, note="halka naraz",
                    mode="reply"):
         with open(listener.LIVE_FILE, "w") as f:
-            json.dump({"chat_name": "Ali",
+            json.dump({"chat_name": "Friend One",
                        "chat_hash": listener.chat_key(chat),
                        "started_at": int(NOW), "expires_at": int(expires),
                        "mode": mode, "note": note}, f)
@@ -207,7 +207,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_live_window_zero_debounce_and_seen_immediate(self):
         self.write_live()
-        self.add(chat=OTHER, chat_name="Ali", text="live hello")
+        self.add(chat=OTHER, chat_name="Friend One", text="live hello")
         seen_calls = []
         def fake_seen(argv):
             seen_calls.append(argv)
@@ -229,7 +229,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_live_window_expired_normal_debounce(self):
         self.write_live(expires=NOW - 10)
-        self.add(chat=OTHER, chat_name="Ali", text="purana window")
+        self.add(chat=OTHER, chat_name="Friend One", text="purana window")
         listener.scan(self.conn, self.state, now=NOW)
         self.assertEqual(listener.flush_due(self.conn, self.state,
                                             now=NOW), 0)
@@ -251,7 +251,7 @@ class ListenerTest(unittest.TestCase):
         # jab window isi chat ki thi (wapas nahi ho sakta), lekin flush
         # par doosra seen ya doosri chat ka note nahi jata.
         self.write_live(chat=OTHER)
-        self.add(chat=OTHER, chat_name="Ali", text="live hello")
+        self.add(chat=OTHER, chat_name="Friend One", text="live hello")
         seen_calls = []
         def fake_seen(argv):
             seen_calls.append(argv)
@@ -274,7 +274,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_pending_then_live_on_immediate_flush(self):
         # Pehle message pending (45s), phir live-on: foran flush + seen
-        self.add(chat=OTHER, chat_name="Ali", text="pehle aya")
+        self.add(chat=OTHER, chat_name="Friend One", text="pehle aya")
         listener.scan(self.conn, self.state, now=NOW)
         self.assertEqual(listener.flush_due(self.conn, self.state,
                                             now=NOW + 5), 0)
@@ -303,7 +303,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_live_seen_failure_flagged(self):
         self.write_live(chat=OTHER)
-        self.add(chat=OTHER, chat_name="Ali", text="hello")
+        self.add(chat=OTHER, chat_name="Friend One", text="hello")
         def fail_seen(argv):
             return 1, "", "boom"
         listener.scan(self.conn, self.state, now=NOW, seen_runner=fail_seen)
@@ -327,7 +327,7 @@ class ListenerTest(unittest.TestCase):
         # flush par seen=True milne par bhi alert queue ho (bug: 11/12
         # live alerts seen-cancel ho rahe thay).
         self.write_live(chat=OTHER)
-        self.add(chat=OTHER, chat_name="Ali", text="live hello")
+        self.add(chat=OTHER, chat_name="Friend One", text="live hello")
         calls, fake = self._seen_runner(receipts=1)
         listener.scan(self.conn, self.state, now=NOW, seen_runner=fake)
         self.conn.execute("INSERT INTO chats VALUES (?,?,?,?,?)",
@@ -342,7 +342,7 @@ class ListenerTest(unittest.TestCase):
         # Phone seen pehle: listener seen par receipts=0, chat pehle se
         # read-through — phir bhi alert jaye.
         self.write_live(chat=OTHER)
-        self.add(chat=OTHER, chat_name="Ali", text="phone par parha")
+        self.add(chat=OTHER, chat_name="Friend One", text="phone par parha")
         self.conn.execute("INSERT INTO chats VALUES (?,?,?,?,?)",
                           (OTHER, 0, 0, self.rowid, int(NOW)))
         self.conn.commit()
@@ -357,8 +357,8 @@ class ListenerTest(unittest.TestCase):
         # Incoming + owner ka reply ek hi scan mein: cancel nahi,
         # live_observe alert jaye taake agent context update kare.
         self.write_live(chat=OTHER)
-        self.add(chat=OTHER, chat_name="Ali", text="hello")
-        self.add(chat=OTHER, chat_name="Ali", text="mera jawab",
+        self.add(chat=OTHER, chat_name="Friend One", text="hello")
+        self.add(chat=OTHER, chat_name="Friend One", text="mera jawab",
                  from_me=1, ts=NOW + 2)
         calls, fake = self._seen_runner()
         listener.scan(self.conn, self.state, now=NOW + 2, seen_runner=fake)
@@ -372,7 +372,7 @@ class ListenerTest(unittest.TestCase):
     def test_live_observe_mode_alert_type(self):
         self.write_live(chat=OTHER, mode="observe",
                         note="bas parho jawab na do")
-        self.add(chat=OTHER, chat_name="Ali", text="observe hello")
+        self.add(chat=OTHER, chat_name="Friend One", text="observe hello")
         calls, fake = self._seen_runner()
         listener.scan(self.conn, self.state, now=NOW, seen_runner=fake)
         self.assertEqual(len(calls), 1)  # seen observe mein bhi foran
@@ -385,7 +385,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_live_expire_after_scan_alert_still_queued(self):
         self.write_live(chat=OTHER, expires=NOW + 5)
-        self.add(chat=OTHER, chat_name="Ali", text="expire race")
+        self.add(chat=OTHER, chat_name="Friend One", text="expire race")
         calls, fake = self._seen_runner()
         listener.scan(self.conn, self.state, now=NOW, seen_runner=fake)
         self.conn.execute("INSERT INTO chats VALUES (?,?,?,?,?)",
@@ -453,7 +453,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_receipts0_uncovered_seen_failed_and_retry_queue(self):
         self.write_live(chat=OTHER)
-        self.add(chat=OTHER, chat_name="Ali", text="seen nahi gaya")
+        self.add(chat=OTHER, chat_name="Friend One", text="seen nahi gaya")
         calls, fake = self._seen_runner(receipts=0)
         listener.scan(self.conn, self.state, now=NOW, seen_runner=fake)
         self.assertEqual(listener.flush_due(
@@ -475,7 +475,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_receipts0_phone_seen_first_not_failure(self):
         self.write_live(chat=OTHER)
-        self.add(chat=OTHER, chat_name="Ali", text="phone par parha")
+        self.add(chat=OTHER, chat_name="Friend One", text="phone par parha")
         self.conn.execute("INSERT INTO chats VALUES (?,?,?,?,?)",
                           (OTHER, 0, 0, self.rowid, int(NOW)))
         self.conn.commit()
@@ -494,7 +494,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_slow_seen_does_not_block_alert(self):
         self.write_live(chat=OTHER, mode="observe")
-        self.add(chat=OTHER, chat_name="Ali", text="slow seen")
+        self.add(chat=OTHER, chat_name="Friend One", text="slow seen")
         def slow(argv):
             time.sleep(1.2)
             return 0, json.dumps({"receipts": 1}), ""
@@ -517,7 +517,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_slow_seen_failure_followup_alert(self):
         self.write_live(chat=OTHER)
-        self.add(chat=OTHER, chat_name="Ali", text="slow fail")
+        self.add(chat=OTHER, chat_name="Friend One", text="slow fail")
         def slow_fail(argv):
             time.sleep(0.6)
             return 1, "", "disconnect"
@@ -538,7 +538,7 @@ class ListenerTest(unittest.TestCase):
     def test_live_burst_seen_coalesced_one_job(self):
         self.write_live(chat=OTHER)
         for i in range(3):
-            self.add(chat=OTHER, chat_name="Ali", text=f"burst {i}")
+            self.add(chat=OTHER, chat_name="Friend One", text=f"burst {i}")
         calls = []
         def slow(argv):
             calls.append(argv)
@@ -555,7 +555,7 @@ class ListenerTest(unittest.TestCase):
         self.assertIn("m3", calls[0][-1])
 
     def test_scan_cap_flag_for_immediate_rescan(self):
-        rows = [(i, GROUP, "Test Group", f"m{i}", OTHER, "Ali",
+        rows = [(i, GROUP, "Test Group", f"m{i}", OTHER, "Friend One",
                  int(NOW), 0, "aam", "aam", None, None, None, None,
                  None, 0, 0) for i in range(1, 503)]
         self.conn.executemany(
@@ -573,7 +573,7 @@ class ListenerTest(unittest.TestCase):
         os.makedirs(os.path.dirname(listener.QUEUE), exist_ok=True)
         with open(listener.QUEUE, "wb") as f:
             f.write(b'{"type": "mess')
-        self.add(chat=OTHER, chat_name="Ali", text="dm hello")
+        self.add(chat=OTHER, chat_name="Friend One", text="dm hello")
         listener.scan(self.conn, self.state, now=NOW)
         pending_copy = json.loads(json.dumps(self.state["pending"]))
         self.assertEqual(listener.flush_due(
@@ -700,7 +700,7 @@ class HookQueueCheckTest(unittest.TestCase):
             return 0
 
     def alert(self, i=1, **kw):
-        a = {"type": "message", "sender": "Ali", "preview": f"msg {i}",
+        a = {"type": "message", "sender": "Friend One", "preview": f"msg {i}",
              "previews": [f"msg {i}"], "count": 1, "msg_id": f"m{i}",
              "alert_id": f"aid{i}", "ts": int(NOW), "live": True,
              "live_mode": "observe", "mode": "observe",
@@ -790,7 +790,7 @@ class HookQueueCheckTest(unittest.TestCase):
         self.assertEqual(p["corrupt_lines"], 1)
         self.assertIn("aid2", open(self.queue).read())
         with open(self.queue, "a") as f:
-            f.write('der": "Ali", "preview": "doosra", "msg_id": "m2"}\n')
+            f.write('der": "Friend One", "preview": "doosra", "msg_id": "m2"}\n')
         r = self.run_hook()
         self.assertEqual(self.payload()["alert_ids"], ["aid2"])
 

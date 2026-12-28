@@ -22,17 +22,17 @@ TIERS = {
     "unknown_sender_tier": "alert_only",
     "tier_rules": {},
     "contacts": [
-        {"name": "Close Contact", "aliases": ["🫠"], "tier": "approval_only",
+        {"name": "Close Contact", "aliases": ["Close Alias"], "tier": "approval_only",
          "dashboard_excluded": True, "live_allowed": True},
-        {"name": "Sister", "tier": "approval_only"},
-        {"name": "Abu Je", "tier": "approval_only"},
-        {"name": "Sir Teacher Contact UK Lvl 3", "tier": "approval_only"},
-        {"name": "Ali", "tier": "draft"},
-        {"name": "Bilal", "tier": "draft"},
-        {"name": "Dilawar Bhai", "tier": "draft"},
-        {"name": "Friend Contact", "tier": "draft"},
-        {"name": "Class Fellow Ajmal UK Lvl 3", "tier": "draft"},
-        {"name": "Own Secondary 🪼", "aliases": ["Own Secondary"],
+        {"name": "Family Member", "tier": "approval_only"},
+        {"name": "Family Elder", "tier": "approval_only"},
+        {"name": "Teacher Contact", "tier": "approval_only"},
+        {"name": "Friend One", "tier": "draft"},
+        {"name": "Friend Two", "tier": "draft"},
+        {"name": "Neighbour Bhai", "tier": "draft"},
+        {"name": "Friend Three", "tier": "draft"},
+        {"name": "Class Fellow", "tier": "draft"},
+        {"name": "Own Secondary", "aliases": ["Own Alias"],
          "tier": "alert_only", "self": True},
     ],
 }
@@ -61,7 +61,7 @@ class ApprovalQueueTest(unittest.TestCase):
                          f"{argv}\nstdout={proc.stdout}\nstderr={proc.stderr}")
         return proc
 
-    def add(self, chat="Ali", *extra):
+    def add(self, chat="Friend One", *extra):
         proc = self.run_cli("add", "--chat", chat, "--incoming", "kal milte hain?",
                             "--draft", "Theek hai", "--draft", "kal bata deta hu",
                             *extra)
@@ -77,28 +77,28 @@ class ApprovalQueueTest(unittest.TestCase):
     # ------------------------------------------------------------- tiers
     def test_tier_resolution_exact_names(self):
         cases = [
-            (("tier", "--chat", "🫠"), "approval_only"),
+            (("tier", "--chat", "Close Alias"), "approval_only"),
             (("tier", "--chat", "Close Contact"), "approval_only"),
-            (("tier", "--chat", "Sister"), "approval_only"),
-            (("tier", "--chat", "Abu Je"), "approval_only"),
-            (("tier", "--chat", "Sir Teacher Contact UK Lvl 3"), "approval_only"),
-            (("tier", "--chat", "Friend Contact"), "draft"),          # known dost
-            (("tier", "--chat", "Class Fellow Ajmal UK Lvl 3"), "draft"),
-            (("tier", "--chat", "Dilawar Bhai"), "draft"),    # exact poora naam
-            (("tier", "--chat", "Ali"), "draft"),
+            (("tier", "--chat", "Family Member"), "approval_only"),
+            (("tier", "--chat", "Family Elder"), "approval_only"),
+            (("tier", "--chat", "Teacher Contact"), "approval_only"),
+            (("tier", "--chat", "Friend Three"), "draft"),          # known dost
+            (("tier", "--chat", "Class Fellow"), "draft"),
+            (("tier", "--chat", "Neighbour Bhai"), "draft"),    # exact poora naam
+            (("tier", "--chat", "Friend One"), "draft"),
             # exact match: partial/substring naam listed nahi = alert_only
-            (("tier", "--chat", "Sister 💕"), "alert_only"),
+            (("tier", "--chat", "Family Member 💕"), "alert_only"),
             (("tier", "--chat", "Alina"), "alert_only"),
             (("tier", "--chat", "Unknown", "--sender", "Unknown"), "alert_only"),
-            (("tier", "--chat", "Ali", "--group"), "alert_only"),
+            (("tier", "--chat", "Friend One", "--group"), "alert_only"),
         ]
         for argv, want in cases:
             self.assertEqual(self.tier(*argv[1:])["tier"], want, argv)
 
     def test_group_sender_name_never_drafts(self):
-        # Group mein sender ka naam Close Contact/Sister jaisa ho tab bhi
+        # Group mein sender ka naam close contacts jaisa ho tab bhi
         # alert_only — group check naam match se pehle hai.
-        for sender in ("🫠", "Close Contact", "Sister", "Sir Teacher Contact UK Lvl 3"):
+        for sender in ("Close Alias", "Close Contact", "Family Member", "Teacher Contact"):
             out = self.tier("--chat", "Class Group", "--sender", sender, "--group")
             self.assertEqual(out["tier"], "alert_only", sender)
             self.assertEqual(out["reason"], "group_default", sender)
@@ -107,16 +107,16 @@ class ApprovalQueueTest(unittest.TestCase):
         out = self.tier("--chat", "Some Business", "--sender", "Ahmed Khan")
         self.assertEqual(out["tier"], "alert_only")
         # DM mein sender display-name impersonation tier nahi badalta:
-        # chat unknown business hai, sender 'Sister' likha ho tab bhi.
-        out = self.tier("--chat", "Some Business", "--sender", "Sister")
+        # chat unknown business hai, sender 'Family Member' likha ho tab bhi.
+        out = self.tier("--chat", "Some Business", "--sender", "Family Member")
         self.assertEqual(out["tier"], "alert_only")
 
-    def test_prime_self_never_drafts(self):
-        for chat in ("Own Secondary 🪼", "Own Secondary"):
+    def test_own_secondary_self_never_drafts(self):
+        for chat in ("Own Secondary", "Own Alias"):
             out = self.tier("--chat", chat)
             self.assertEqual(out["tier"], "alert_only", chat)
             self.assertEqual(out["reason"], "self", chat)
-        self.run_cli("add", "--chat", "Own Secondary 🪼", "--draft", "hi", expect=1)
+        self.run_cli("add", "--chat", "Own Secondary", "--draft", "hi", expect=1)
 
     def test_generic_alias_never_matches(self):
         for chat in ("Bhai", "Mama", "Ammi", "Abu", "Papa", "Behen",
@@ -180,7 +180,7 @@ class ApprovalQueueTest(unittest.TestCase):
         self.run_cli("approve", rid, expect=1)
 
     def test_expired_draft_cannot_approve(self):
-        rid = self.add("Ali", "--ttl-hours", "0.0001")
+        rid = self.add("Friend One", "--ttl-hours", "0.0001")
         time.sleep(0.5)
         out = json.loads(self.run_cli("expire").stdout)
         self.assertEqual(out["expired"], 1)
@@ -188,7 +188,7 @@ class ApprovalQueueTest(unittest.TestCase):
         self.run_cli("approve", rid, expect=1)
 
     def test_list_pending_only(self):
-        a, b = self.add("Ali"), self.add("Bilal")
+        a, b = self.add("Friend One"), self.add("Friend Two")
         self.run_cli("reject", a)
         out = json.loads(self.run_cli("list", "--json").stdout)
         self.assertEqual([r["id"] for r in out], [b])
@@ -218,17 +218,17 @@ class ApprovalQueueTest(unittest.TestCase):
         conn = sqlite3.connect(db)
         conn.execute("CREATE TABLE chats (jid TEXT, name TEXT)")
         fake_jid = FAKE_TO + "@s.whatsapp.net"
-        conn.execute("INSERT INTO chats VALUES (?, ?)", (fake_jid, "Ali"))
+        conn.execute("INSERT INTO chats VALUES (?, ?)", (fake_jid, "Friend One"))
         conn.execute("INSERT INTO chats VALUES (?, ?)",
-                     ("10000000001@s.whatsapp.net", "Ali"))  # duplicate naam
+                     ("10000000001@s.whatsapp.net", "Friend One"))  # duplicate naam
         conn.commit()
         conn.close()
         # Duplicate naam: ghalat chat ke risk par refuse.
         with self.assertRaises(SystemExit):
-            aq.resolve_recipient("Ali", db=db)
+            aq.resolve_recipient("Friend One", db=db)
         # Hash se exact ek match.
         self.assertEqual(
-            aq.resolve_recipient("Ali", aq.chat_key(fake_jid), db=db), fake_jid)
+            aq.resolve_recipient("Friend One", aq.chat_key(fake_jid), db=db), fake_jid)
         with self.assertRaises(SystemExit):
             aq.resolve_recipient("Nobody", db=db)
 
@@ -247,7 +247,7 @@ class DecisionTest(unittest.TestCase):
         conn.execute("CREATE TABLE messages (chat_jid TEXT, msg_id TEXT,"
                      " ts INTEGER, from_me INTEGER, text TEXT,"
                      " reaction_to_id TEXT)")
-        conn.execute("INSERT INTO chats VALUES (?, ?)", (self.jid, "Ali"))
+        conn.execute("INSERT INTO chats VALUES (?, ?)", (self.jid, "Friend One"))
         conn.commit()
         conn.close()
         sys.path.insert(0, str(HERE))
@@ -264,7 +264,7 @@ class DecisionTest(unittest.TestCase):
         now = int(time.time())
         rec = {
             "id": "aq-test01", "status": "pending", "tier": "draft",
-            "tier_reason": "name", "chat_name": "Ali", "sender": "Ali",
+            "tier_reason": "name", "chat_name": "Friend One", "sender": "Friend One",
             "group": None, "chat_hash": None,
             "incoming": {"previews": ["kal milte hain?"], "quoted": None,
                          "count": 1, "time_pkt": None, "msg_id": None,
@@ -300,7 +300,7 @@ class DecisionTest(unittest.TestCase):
             db=self.db, runner=self.fake_runner, verify_timeout=3,
             live_file=self.live, **kw)
 
-    def write_window(self, mode="observe", chat="Ali", jid=None, **over):
+    def write_window(self, mode="observe", chat="Friend One", jid=None, **over):
         now = int(time.time())
         data = {"chat_name": chat,
                 "chat_hash": self.aq.chat_key(jid or self.jid),
@@ -463,15 +463,15 @@ class LiveWindowTest(unittest.TestCase):
     def test_live_status_off_and_reply_refused_without_window(self):
         out = json.loads(self.run_cli("live-status").stdout)
         self.assertFalse(out["live"])
-        self.run_cli("live-reply", "--chat", "Ali", "--draft", "hi",
+        self.run_cli("live-reply", "--chat", "Friend One", "--draft", "hi",
                      "--msg-id", "m1", expect=1)
         # msg-id lazmi hai (fail-closed): baghair msg-id argparse rokta hai
-        self.run_cli("live-reply", "--chat", "Ali", "--draft", "hi",
+        self.run_cli("live-reply", "--chat", "Friend One", "--draft", "hi",
                      expect=2)
 
     def test_live_expired_window_cleaned(self):
         self.live.write_text(json.dumps(
-            {"chat_name": "Ali", "chat_hash": "abc",
+            {"chat_name": "Friend One", "chat_hash": "abc",
              "expires_at": int(time.time()) - 10}))
         out = json.loads(self.run_cli("live-status").stdout)
         self.assertFalse(out["live"])
@@ -517,9 +517,9 @@ class LiveWindowTest(unittest.TestCase):
                 from_me INTEGER, text TEXT, reaction_to_id TEXT);
         """)
         conn.execute("INSERT INTO chats VALUES (?,?)",
-                     ("15550000003@s.whatsapp.net", "🫠"))
+                     ("15550000003@s.whatsapp.net", "Close Alias"))
         conn.execute("INSERT INTO chats VALUES (?,?)",
-                     ("15550000009@s.whatsapp.net", "Ali"))
+                     ("15550000009@s.whatsapp.net", "Friend One"))
         conn.execute("INSERT INTO chats VALUES (?,?)",
                      ("15550000010@g.us", "Class Group"))
         conn.commit(); conn.close()
@@ -529,17 +529,17 @@ class LiveWindowTest(unittest.TestCase):
         root = Path(self.tmp.name)
         self.env["WACLI_DB"] = str(self._fake_db(root))
         # Doosri chat bina --force nahi lagti
-        self.run_cli("live-on", "--chat", "Ali", "--minutes", "5", expect=1)
+        self.run_cli("live-on", "--chat", "Friend One", "--minutes", "5", expect=1)
         self.run_cli("live-on", "--chat", "Class Group", "--minutes", "5",
                      expect=1)
-        # live_allowed chat (Close Contact) bina force lagti hai, tier echo
+        # live_allowed chat (close contact) bina force lagti hai, tier echo
         out = json.loads(self.run_cli(
-            "live-on", "--chat", "🫠", "--minutes", "5").stdout)
+            "live-on", "--chat", "Close Alias", "--minutes", "5").stdout)
         self.assertTrue(out["live"]); self.assertEqual(out["tier"],
                                                       "approval_only")
         # Switch par warning
         out = json.loads(self.run_cli(
-            "live-on", "--chat", "Ali", "--minutes", "5",
+            "live-on", "--chat", "Friend One", "--minutes", "5",
             "--force").stdout)
         self.assertIn("warning", out)
         self.run_cli("live-off")
@@ -549,12 +549,12 @@ class LiveWindowTest(unittest.TestCase):
         self.env["WACLI_DB"] = str(self._fake_db(root))
         # Default mode observe hai (owner pehle bas parhwata hai).
         out = json.loads(self.run_cli(
-            "live-on", "--chat", "🫠", "--minutes", "5").stdout)
+            "live-on", "--chat", "Close Alias", "--minutes", "5").stdout)
         self.assertEqual(out["mode"], "observe")
         out = json.loads(self.run_cli("live-status").stdout)
         self.assertEqual(out["mode"], "observe")
         # Observe mein live-reply code se refuse, kuch nahi jata.
-        proc = self.run_cli("live-reply", "--chat", "🫠",
+        proc = self.run_cli("live-reply", "--chat", "Close Alias",
                             "--draft", "Ge", "--msg-id", "m1", expect=1)
         self.assertIn("observe", proc.stderr + proc.stdout)
         # 'Sambhal lo' par ek command se reply mode; expiry qaim.
@@ -563,7 +563,7 @@ class LiveWindowTest(unittest.TestCase):
         self.assertGreater(out["seconds_left"], 0)
         # Reply mode mein observe wali rok nahi; msg na milne par
         # fail-closed rok lagti hai (fake DB mein incoming nahi).
-        proc = self.run_cli("live-reply", "--chat", "🫠",
+        proc = self.run_cli("live-reply", "--chat", "Close Alias",
                             "--draft", "Ge", "--msg-id", "m1", expect=1)
         self.assertNotIn("observe mode hai", proc.stderr + proc.stdout)
         # Wapas observe bhi ek command se.
@@ -639,10 +639,10 @@ class LiveWindowTest(unittest.TestCase):
         root = Path(self.tmp.name)
         self.env["WACLI_DB"] = str(self._fake_db(root))
         kid = json.loads(self.run_cli(
-            "add", "--chat", "🫠", "--incoming", "hi",
+            "add", "--chat", "Close Alias", "--incoming", "hi",
             "--draft", "Ge").stdout)["id"]
         aid = json.loads(self.run_cli(
-            "add", "--chat", "Ali", "--incoming", "hi",
+            "add", "--chat", "Friend One", "--incoming", "hi",
             "--draft", "Ge").stdout)["id"]
         snap = subprocess.run(
             [sys.executable, str(HERE / "dashboard_snapshot.py")],
@@ -676,7 +676,7 @@ class LiveWindowTest(unittest.TestCase):
                       "khud jawab"))
         conn.commit(); conn.close()
         did = json.loads(self.run_cli(
-            "add", "--chat", "Ali", "--incoming", "hi", "--msg-id", "inc9",
+            "add", "--chat", "Friend One", "--incoming", "hi", "--msg-id", "inc9",
             "--draft", "Ge").stdout)["id"]
         self.run_cli("approve", did)
         self.run_cli("send", did, "--dry-run", expect=1)
@@ -706,9 +706,9 @@ class ObserveGuardAndFreshnessTest(unittest.TestCase):
                 deleted_for_me INTEGER DEFAULT 0, deleted_at INTEGER,
                 payload_purged_at INTEGER);
         """)
-        conn.execute("INSERT INTO chats VALUES (?,?)", (self.ALI, "Ali"))
+        conn.execute("INSERT INTO chats VALUES (?,?)", (self.ALI, "Friend One"))
         conn.execute("INSERT INTO chats VALUES (?,?)",
-                     (self.BILAL, "Bilal"))
+                     (self.BILAL, "Friend Two"))
         conn.commit(); conn.close()
         self.marker = root / "pipeline-calls.jsonl"
         fake = root / "fake-send.py"
@@ -752,7 +752,7 @@ class ObserveGuardAndFreshnessTest(unittest.TestCase):
                          f"{argv}\n{proc.stdout}\n{proc.stderr}")
         return proc
 
-    def write_window(self, mode="observe", chat="Ali", jid=None, **over):
+    def write_window(self, mode="observe", chat="Friend One", jid=None, **over):
         now = int(time.time())
         data = {"chat_name": chat,
                 "chat_hash": self.aq.chat_key(jid or self.ALI),
@@ -779,7 +779,7 @@ class ObserveGuardAndFreshnessTest(unittest.TestCase):
     # ------------------------------------------------ fail-closed (3)
     def test_fail_closed_mode_and_timestamps(self):
         now = int(time.time())
-        base = {"chat_name": "Ali",
+        base = {"chat_name": "Friend One",
                 "chat_hash": self.aq.chat_key(self.ALI),
                 "started_at": now, "expires_at": now + 600}
         for mode in (None, "", "Reply", "REPLY", "observ", "reply ",
@@ -831,7 +831,7 @@ class ObserveGuardAndFreshnessTest(unittest.TestCase):
         self.add_msg(self.ALI, "inc1", now - 60)
         self.write_window("observe")
         did = json.loads(self.run_cli(
-            "add", "--chat", "Ali", "--incoming", "hi",
+            "add", "--chat", "Friend One", "--incoming", "hi",
             "--msg-id", "inc1", "--draft", "Ge").stdout)["id"]
         # approve --send blocked, kuch nahi gaya, draft approved raha.
         proc = self.run_cli("approve", did, "--send", expect=1)
@@ -853,7 +853,7 @@ class ObserveGuardAndFreshnessTest(unittest.TestCase):
         self.add_msg(self.BILAL, "incb", now - 60)
         self.write_window("observe")  # window Ali par hai
         did = json.loads(self.run_cli(
-            "add", "--chat", "Bilal", "--incoming", "hi",
+            "add", "--chat", "Friend Two", "--incoming", "hi",
             "--msg-id", "incb", "--draft", "Ge").stdout)["id"]
         self.run_cli("approve", did)
         # --to bare phone aur JID dono roop mein observe chat blocked.
@@ -869,7 +869,7 @@ class ObserveGuardAndFreshnessTest(unittest.TestCase):
         self.write_window("observe")
         calls = []
         ok, detail = self.aq.run_pipeline(
-            {"draft_bubbles": ["Ge"], "chat_name": "Ali"}, self.ALI,
+            {"draft_bubbles": ["Ge"], "chat_name": "Friend One"}, self.ALI,
             False, runner=lambda a: calls.append(a) or (0, "{}", ""),
             live_file=self.live)
         self.assertFalse(ok)
@@ -881,25 +881,25 @@ class ObserveGuardAndFreshnessTest(unittest.TestCase):
         now = int(time.time())
         self.add_msg(self.ALI, "inc1", now - 30)
         self.write_window("reply")
-        proc = self.run_cli("live-reply", "--chat", "Ali",
+        proc = self.run_cli("live-reply", "--chat", "Friend One",
                             "--draft", "Ge", "--msg-id", "inc1")
         out = json.loads(proc.stdout)
         self.assertTrue(out["ok"]); self.assertTrue(out["verified"])
         self.assertEqual(out["live_mode"], "reply")
         self.assertEqual(len(self.marker_calls()), 1)
         # Duplicate claim blocked.
-        self.run_cli("live-reply", "--chat", "Ali", "--draft", "Ge",
+        self.run_cli("live-reply", "--chat", "Friend One", "--draft", "Ge",
                      "--msg-id", "inc1", expect=1)
         # Observe: refuse, pipeline nahi chali.
         self.add_msg(self.ALI, "inc2", now - 10)
         self.write_window("observe")
-        proc = self.run_cli("live-reply", "--chat", "Ali",
+        proc = self.run_cli("live-reply", "--chat", "Friend One",
                             "--draft", "Ge", "--msg-id", "inc2",
                             expect=1)
         self.assertIn("observe", proc.stderr)
         self.assertEqual(len(self.marker_calls()), 1)
         # Force explicit: gaya, log + claim mein marker.
-        proc = self.run_cli("live-reply", "--chat", "Ali",
+        proc = self.run_cli("live-reply", "--chat", "Friend One",
                             "--draft", "Ge", "--msg-id", "inc2",
                             "--force-observe-override")
         out = json.loads(proc.stdout)
@@ -917,7 +917,7 @@ class ObserveGuardAndFreshnessTest(unittest.TestCase):
         self.add_msg(self.ALI, "inc1", now - 60)
         self.write_window("observe")
         did = json.loads(self.run_cli(
-            "add", "--chat", "Ali", "--incoming", "hi",
+            "add", "--chat", "Friend One", "--incoming", "hi",
             "--msg-id", "inc1", "--draft", "Ge").stdout)["id"]
         token = self.root / "token.txt"
         token.write_text("test-token")
@@ -1028,8 +1028,8 @@ class ObserveGuardAndFreshnessTest(unittest.TestCase):
         self.aq.ALERT_QUEUE = self.root / "alerts.jsonl"
         self.addCleanup(setattr, self.aq, "ALERT_QUEUE", old)
         self.aq._live_failure_alert(
-            "Ali", "pipeline fail",
-            window={"chat_name": "Ali", "mode": "observe",
+            "Friend One", "pipeline fail",
+            window={"chat_name": "Friend One", "mode": "observe",
                     "note": "bas parho"}, msg_id="inc1")
         alert = json.loads(
             (self.root / "alerts.jsonl").read_text().splitlines()[-1])

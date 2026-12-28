@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """WhatsApp dashboard decision listener — 127.0.0.1:18742 sirf.
 
-Dashboard Space mein owner approve/edit/reject dabata hai; Space ka
+Dashboard UI mein owner approve/edit/reject dabata hai; Dashboard ka
 server is local listener ko POST karta hai:
 
   POST /decision  {token, draft_id, revision,
@@ -52,21 +52,27 @@ def token_path() -> Path:
     env = os.environ.get("DASHBOARD_TOKEN_FILE")
     if env:
         return Path(env)
+    state = Path(os.environ.get(
+        "WHATSAPP_AGENT_STATE_DIR",
+        os.path.expanduser("~/.local/state/whatsapp-agent")))
     for cand in (BASE / "dashboard-token.txt",
-                 BASE / ".." / ".." / ".." / "dashboard-token.txt"):
+                 state / "dashboard-token.txt"):
         if cand.is_file():
             return cand.resolve()
-    return BASE / "dashboard-token.txt"
+    return state / "dashboard-token.txt"
 
 
 def log_path() -> Path:
     env = os.environ.get("DASHBOARD_LOG_FILE")
     if env:
         return Path(env)
-    for cand in (BASE / "logs", BASE / ".." / ".." / ".." / "logs"):
+    state = Path(os.environ.get(
+        "WHATSAPP_AGENT_STATE_DIR",
+        os.path.expanduser("~/.local/state/whatsapp-agent")))
+    for cand in (BASE / "logs", state / "logs"):
         if cand.is_dir():
             return (cand / "dashboard-listener.log").resolve()
-    return BASE / "logs" / "dashboard-listener.log"
+    return state / "logs" / "dashboard-listener.log"
 
 
 def log_line(draft_id: str, decision: str, status: str, latency_ms: int):

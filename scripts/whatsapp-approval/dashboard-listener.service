@@ -1,3 +1,4 @@
+# Template: install-dashboard-listener.sh renders @PLACEHOLDERS@ for your machine.
 [Unit]
 Description=WhatsApp dashboard decision listener (127.0.0.1:18742)
 After=network-online.target
@@ -5,9 +6,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=HOME=/home/hatch
-WorkingDirectory=/home/hatch/workspace/whatsapp-agent
-ExecStart=/usr/bin/python3 /home/hatch/workspace/whatsapp-agent/dashboard-listener.py
+Environment=HOME=@HOME@
+Environment=WACLI_BIN=@WACLI_BIN@
+Environment=WHATSAPP_AGENT_STATE_DIR=@STATE_DIR@
+Environment=DASHBOARD_TOKEN_FILE=@STATE_DIR@/dashboard-token.txt
+Environment=DASHBOARD_LOG_FILE=@STATE_DIR@/logs/dashboard-listener.log
+EnvironmentFile=-@STATE_DIR@/whatsapp-agent.env
+WorkingDirectory=@STATE_DIR@
+ExecStart=/usr/bin/python3 @SCRIPT_DIR@/dashboard-listener.py
 Restart=always
 RestartSec=3
 KillSignal=SIGTERM

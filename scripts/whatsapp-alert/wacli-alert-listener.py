@@ -4,11 +4,11 @@
 Sync daemon ke NDJSON events mein message event nahi aata, is liye ye
 listener wacli.db-wal ki tabdeeli (filesystem event, 0.5s check) par jaagta
 hai, naye incoming DM messages ko per-chat pending batch mein rakhta hai,
-aur debounce window ke baad alert queue (JSONL) mein daalta hai. Muse hook
+aur debounce window ke baad alert queue (JSONL) mein daalta hai. the agent hook
 queue ko utha kar owner ko main chat mein alert deta hai.
 
-Debounce (owner approved, 2026-12-24):
-- Aam chat 45s, important contact (Close Contact) 15s. Naya message timer reset
+Debounce (owner-approved, 2026-12-24):
+- Aam chat 45s, important contact (close contact) 15s. Naya message timer reset
   karta hai, lekin pehle message se max 2 minute cap.
 - Window ke doran owner khud reply kar de to alert cancel (khamoshi).
 - Message window ke andar seen ho jaye to alert bilkul cancel
@@ -36,17 +36,17 @@ queue mein ek hi alert daalta hai ("session band ho gaya hai, re-pair
 chahiye"); marker ke content hash se dedupe hota hai, re-pair par marker
 hatte hi dedupe reset ho jata hai taake agli dafa phir alert aye.
 
-Rules: alert only, kisi ko auto-reply NAHI (Close Contact ko bhi nahi), chat
+Rules: alert only, kisi ko auto-reply NAHI (close contact ko bhi nahi), chat
 seen nahi hoti. Newsletters/bot/status ignore.
 
-Live handling window (2026-12-28, owner approved fix): jab owner kisi
+Live handling window (2026-12-28, owner-approved fix): jab owner kisi
 chat ke liye handling window de (`approval_queue.py live-on --chat X
 --minutes N`), to `live-window.json` (0600, sirf chat naam + hash +
 expiry + note; number/JID kabhi nahi) mein entry banti hai. Us chat ke
 incoming par debounce ZERO hai: message DB mein aate hi listener usi
 scan mein seen sab se pehle bhej kar (inotify wake, daemon delegate
 socket seedha, subprocess sirf fallback) alert queue mein daal deta
-hai (`live: true`). Wajah: Muse hook ka minimum poll 5s hai, agent
+hai (`live: true`). Wajah: the agent hook ka minimum poll 5s hai, agent
 wake us se tez ho hi nahi sakta — seen is liye listener khud karta
 hai (measured DB-insert se seen socket tak <1ms), aur agent reply
 fast pipeline (typing 3-4s) se total 10-15s ke andar de. Window expiry
@@ -108,14 +108,17 @@ IMPORTANT_DEBOUNCE_SECS = float(os.environ.get("WACLI_ALERT_IMPORTANT_DEBOUNCE_S
 MAX_DEBOUNCE_SECS = float(os.environ.get("WACLI_ALERT_MAX_DEBOUNCE_SECS", "120"))
 LIVE_FILE = os.environ.get("WACLI_LIVE_WINDOW_FILE",
                            os.path.join(BASE, "live-window.json"))
-WACLI_BIN = os.environ.get("WACLI_BIN",
-                           os.path.join(BASE, "wacli-call-test"))
+WACLI_BIN = os.environ.get(
+    "WACLI_BIN",
+    os.path.join(BASE, "..", "..", "wacli")
+    if os.path.exists(os.path.join(BASE, "..", "..", "wacli"))
+    else "wacli")
 # Sync daemon ka delegate socket (store dir mein .send.sock). Seen seedha
 # yahan jata hai — subprocess spawn (~18ms) bhi nahi, measured ~1ms.
 DELEGATE_SOCKET = os.environ.get(
     "WACLI_DELEGATE_SOCKET", os.path.join(os.path.dirname(DB), ".send.sock"))
 IMPORTANT_NAMES = [s.strip() for s in
-                   os.environ.get("WACLI_ALERT_IMPORTANT_NAMES", "🫠,Close Contact").split(",")
+                   os.environ.get("WACLI_ALERT_IMPORTANT_NAMES", "").split(",")
                    if s.strip()]
 # Seen kabhi alert/scan ko block na kare (2026-12-28 HIGH fix): seen
 # alag worker thread mein jata hai, flush sirf chhoti grace wait karta
@@ -563,7 +566,8 @@ def time_pkt(ts):
     try:
         from zoneinfo import ZoneInfo
         from datetime import datetime
-        return datetime.fromtimestamp(ts, ZoneInfo("Asia/Karachi")).strftime("%H:%M PKT")
+        tz = ZoneInfo(os.environ.get("WACLI_TIMEZONE", "Asia/Karachi"))
+        return datetime.fromtimestamp(ts, tz).strftime("%H:%M %Z")
     except Exception:
         try:
             return time.strftime("%H:%M PKT", time.gmtime(ts + 5 * 3600))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """WhatsApp reply pipeline: seen -> typing -> send -> paused.
 
-Jab Muse owner ki taraf se WhatsApp reply bheje to ye wrapper use hota hai
+Jab the agent owner ki taraf se WhatsApp reply bheje to ye wrapper use hota hai
 taake sequence insaan jaisa lage:
 
   1. seen     `wacli chats mark-read --chat <to> --receipts`
@@ -12,7 +12,7 @@ taake sequence insaan jaisa lage:
      `wacli presence paused --to <to>`
 
 Ye auto-reply NAHI hai. Sirf tab chalao jab owner reply bhejne ka kahe —
-personal chats (Close Contact samait) mein bhi yehi rule hai.
+personal chats (close contacts samait) mein bhi yehi rule hai.
 
 Observe guard (direct raasta bhi): live window file
 (`$WACLI_LIVE_WINDOW_FILE`, warna whatsapp-agent/live-window.json
@@ -79,7 +79,7 @@ def find_wacli() -> str:
     if on_path:
         return on_path
     here = Path(__file__).resolve().parent  # scripts/whatsapp-send/
-    for cand in (here / ".." / ".." / ".." / "wacli-call-test",
+    for cand in (here / ".." / ".." / "wacli",
                  here / ".." / ".." / "dist" / "wacli"):
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand.resolve())
@@ -106,7 +106,10 @@ def live_window_path() -> Path | None:
     if env:
         return Path(env)
     here = Path(__file__).resolve().parent  # scripts/whatsapp-send/
-    for cand in (here / ".." / ".." / ".." / "live-window.json",
+    state = Path(os.environ.get(
+        "WHATSAPP_AGENT_STATE_DIR",
+        os.path.expanduser("~/.local/state/whatsapp-agent")))
+    for cand in (state / "live-window.json",
                  here / ".." / "whatsapp-approval" / "live-window.json",
                  here / "live-window.json"):
         if cand.is_file():

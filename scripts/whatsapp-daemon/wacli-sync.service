@@ -1,3 +1,6 @@
+# Template: install-sync-service.sh renders @PLACEHOLDERS@ for your machine.
+# If your network needs a proxy, add Environment=http_proxy=... lines
+# (and https_proxy) here or in @STATE_DIR@/whatsapp-agent.env.
 [Unit]
 Description=wacli WhatsApp sync daemon
 After=network-online.target
@@ -5,15 +8,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=HOME=/home/hatch
-Environment=https_proxy=http://hatch-egress-proxy:3128
-Environment=http_proxy=http://hatch-egress-proxy:3128
-Environment=HTTPS_PROXY=http://hatch-egress-proxy:3128
-Environment=HTTP_PROXY=http://hatch-egress-proxy:3128
-Environment=no_proxy=localhost,127.0.0.1
-Environment=NO_PROXY=localhost,127.0.0.1
-Environment=SSL_CERT_FILE=/run/hatch/egress-tls/ca-bundle.pem
-ExecStart=/home/hatch/workspace/whatsapp-agent/wacli-sync-daemon.sh run
+Environment=HOME=@HOME@
+Environment=WACLI_BIN=@WACLI_BIN@
+EnvironmentFile=-@STATE_DIR@/whatsapp-agent.env
+ExecStart=@SCRIPT_DIR@/wacli-sync-daemon.sh run
 Restart=always
 RestartSec=5
 KillSignal=SIGTERM

@@ -1,3 +1,4 @@
+# Template: install-alert-listener.sh renders @PLACEHOLDERS@ for your machine.
 [Unit]
 Description=wacli WhatsApp real-time incoming message alert listener
 After=network-online.target
@@ -5,9 +6,16 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=HOME=/home/hatch
-WorkingDirectory=/home/hatch/workspace/whatsapp-agent
-ExecStart=/usr/bin/python3 /home/hatch/workspace/whatsapp-agent/wacli-alert-listener.py
+Environment=HOME=@HOME@
+Environment=WACLI_BIN=@WACLI_BIN@
+Environment=WACLI_ALERT_QUEUE=@STATE_DIR@/alerts/queue.jsonl
+Environment=WACLI_ALERT_STATE=@STATE_DIR@/alerts/listener-state.json
+Environment=WACLI_ALERT_LOG=@STATE_DIR@/logs/wacli-alert-listener.log
+Environment=WACLI_LIVE_WINDOW_FILE=@STATE_DIR@/live-window.json
+# Optional owner settings (e.g. WACLI_ALERT_IMPORTANT_NAMES=Name One,Name Two):
+EnvironmentFile=-@STATE_DIR@/whatsapp-agent.env
+WorkingDirectory=@STATE_DIR@
+ExecStart=/usr/bin/python3 @SCRIPT_DIR@/wacli-alert-listener.py
 Restart=always
 RestartSec=3
 KillSignal=SIGTERM

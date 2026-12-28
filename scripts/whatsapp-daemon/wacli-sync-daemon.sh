@@ -16,7 +16,9 @@
 set -u
 
 BASE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN="${WACLI_BIN:-$BASE/wacli-call-test}"
+REPO_DIR="$(cd "$BASE/../.." && pwd)"
+BIN="${WACLI_BIN:-$REPO_DIR/wacli}"
+[ -x "$BIN" ] || BIN="$(command -v wacli || echo "$BIN")"
 STORE="${WACLI_STORE_DIR:-$HOME/.local/state/wacli}"
 PRESENCE="${WACLI_SYNC_PRESENCE:-quiet}"
 STALE="${WACLI_SYNC_STALE_THRESHOLD:-2m}"

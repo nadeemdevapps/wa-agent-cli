@@ -2,16 +2,83 @@
 
 ![wacli banner](docs/assets/readme-banner.jpg)
 
-[![CI](https://img.shields.io/github/actions/workflow/status/openclaw/wacli/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/openclaw/wacli/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/openclaw/wacli?style=flat-square)](https://github.com/openclaw/wacli/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/nadeemdevapps/wacli-call/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/nadeemdevapps/wacli-call/actions/workflows/ci.yml)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-blue?style=flat-square)](https://github.com/openclaw/wacli/releases/latest)
-[![License](https://img.shields.io/github/license/openclaw/wacli?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/github/license/nadeemdevapps/wacli-call?style=flat-square)](LICENSE)
 [![Homebrew](https://img.shields.io/badge/Homebrew-openclaw%2Ftap-orange?style=flat-square)](https://github.com/openclaw/homebrew-tap)
 [![Docs](https://img.shields.io/badge/docs-wacli.sh-blue?style=flat-square)](https://wacli.sh)
 
 `wacli` is a scriptable WhatsApp client for people and tools that work from the command line. It pairs as a linked device, mirrors messages into a local SQLite store, and supports search, sending, and chat management.
 
 > `wacli` uses the WhatsApp Web protocol through [`whatsmeow`](https://github.com/tulir/whatsmeow). It is not affiliated with WhatsApp or Meta.
+
+## About this fork
+
+This repository is a fork of [openclaw/wacli](https://github.com/openclaw/wacli)
+(MIT licensed; all upstream credit belongs to its authors). It tracks
+upstream and adds, in the CLI and in `scripts/`:
+
+- **Outbound missed-call loop** — `wacli call <number> --count N`
+  places 1:1 voice-call signaling (ring, then hang up; no audio),
+  delegated to the running sync daemon so ringing never blocks
+  message sync. See [docs/call.md](docs/call.md).
+- **Batch send** — `wacli send batch` sends many messages to one
+  chat in a single session with pacing and end validation.
+- **`wacli chats delete`** — deletes a chat on the phone and all
+  linked devices, not just locally.
+- **Sync reliability supervisor** (`scripts/whatsapp-daemon/`) —
+  keeps `sync --follow` connected, restarts it on sustained
+  disconnect/stale state, systemd unit included.
+- **Alert listener** (`scripts/whatsapp-alert/`) — watches the
+  local DB for incoming messages and queues debounced alerts
+  (DMs, group @mentions/quote-replies, session revoke) for an
+  agent hook; no auto-reply, chat is not marked seen.
+- **Draft-and-approval queue** (`scripts/whatsapp-approval/`) —
+  per-contact tiers (`approval_only` / `draft` / `alert_only`,
+  exact saved-name matching, default `alert_only`), drafts that
+  send only after explicit owner approval through a seen → typing
+  → send pipeline, and an observe/reply live handling window.
+- **Dashboard decision listener** — a localhost, token-authenticated
+  endpoint that applies approve/edit/reject decisions from an
+  external dashboard UI.
+
+Full detail: [docs/fork-features.md](docs/fork-features.md) and each
+`scripts/*/` README.
+
+**Not included:** any dashboard web UI, contact/style files, tiers
+configuration (only `scripts/whatsapp-approval/tiers.example.json`),
+or session/message data. You bring your own agent, dashboard and
+configuration.
+
+> **Ban risk:** this is an unofficial linked-device client. WhatsApp
+> can restrict or ban accounts that use unofficial clients, and
+> repeated missed calls or message bursts increase that risk. Use
+> it only on your own account, at your own risk. Not affiliated
+> with WhatsApp or Meta.
+
+### Minimal fork setup
+
+```sh
+git clone https://github.com/nadeemdevapps/wacli-call.git
+cd wacli-call
+CGO_ENABLED=1 CGO_CFLAGS="-Wno-error=missing-braces" \
+  go build -tags sqlite_fts5 -o wacli ./cmd/wacli
+./wacli auth                 # pair as a linked device
+./wacli sync --follow        # keep the local store current
+```
+
+For the agent helpers, copy
+`scripts/whatsapp-approval/tiers.example.json` to
+`~/.local/state/whatsapp-agent/tiers.json` and edit the exact saved
+names, set `WACLI_ALERT_IMPORTANT_NAMES` to your own important
+contacts (comma-separated exact saved names; empty by default), and
+install the systemd units with the `install-*.sh` scripts under
+`scripts/` (they render paths for your machine; state lives in
+`$WHATSAPP_AGENT_STATE_DIR`, default `~/.local/state/whatsapp-agent`,
+overridable per file via the env vars documented in each README).
+
+The upstream README follows; note its install instructions
+(Homebrew, releases) install upstream wacli, not this fork.
 
 ## Install
 
