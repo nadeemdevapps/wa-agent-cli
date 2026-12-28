@@ -3,9 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/openclaw/wacli/internal/fsutil"
@@ -91,31 +89,4 @@ func (a *App) startConnectedStateWriter(ctx context.Context) {
 		state:    func() bool { return a.wa.IsConnected() && a.wa.IsAuthed() },
 	}
 	go w.run(ctx)
-}
-
-// ReadConnectedState parses CONNECTED_STATE for external tooling and tests.
-// ok is false when the file is missing or malformed.
-func ReadConnectedState(storeDir string) (state string, since, updated time.Time, ok bool) {
-	data, err := os.ReadFile(filepath.Join(storeDir, ConnectedStateFile))
-	if err != nil {
-		return "", time.Time{}, time.Time{}, false
-	}
-	for _, field := range strings.Fields(strings.TrimSpace(string(data))) {
-		key, value, found := strings.Cut(field, "=")
-		if !found {
-			continue
-		}
-		switch key {
-		case "state":
-			state = value
-		case "since":
-			since, _ = time.Parse(time.RFC3339, value)
-		case "updated":
-			updated, _ = time.Parse(time.RFC3339, value)
-		}
-	}
-	if state != "connected" && state != "disconnected" {
-		return "", time.Time{}, time.Time{}, false
-	}
-	return state, since, updated, true
 }

@@ -236,12 +236,6 @@ var warmupCache = struct {
 	entries map[string]warmupCacheEntry
 }{entries: map[string]warmupCacheEntry{}}
 
-func resetWarmupCache() {
-	warmupCache.Lock()
-	defer warmupCache.Unlock()
-	warmupCache.entries = map[string]warmupCacheEntry{}
-}
-
 // A missing privacy token can drop a send even after a successful response.
 // Resolve the registered number and prime user info, keeping lookup failures nonfatal.
 func warmupRecipient(ctx context.Context, wa userInfoResolver, jid types.JID, stderr io.Writer) types.JID {

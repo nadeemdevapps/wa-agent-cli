@@ -16,6 +16,13 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
+// resetWarmupCache is test-only: production entries expire by TTL.
+func resetWarmupCache() {
+	warmupCache.Lock()
+	defer warmupCache.Unlock()
+	warmupCache.entries = map[string]warmupCacheEntry{}
+}
+
 func TestRunSendOperationRetriesRetryableError(t *testing.T) {
 	var reconnects int
 	attempts := 0
