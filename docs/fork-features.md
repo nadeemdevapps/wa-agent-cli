@@ -20,7 +20,7 @@ ring/signaling ke liye hai (missed-call purpose). Detail: [call.md](call.md),
 history: [calls.md](calls.md).
 
 ```bash
-wacli call <number> [--ring-seconds 20] [--count 1] [--interval 1s] [--hangup-on-answer=true] [--json]
+wacli call <number> [--ring-seconds 20] [--count 1] [--interval 1s] [--hangup-on-answer=true] [--stop-on-reply=true] [--json]
 ```
 
 - `--ring-seconds` (default 20, max 300): jawab na aye to itni dair ring
@@ -29,6 +29,16 @@ wacli call <number> [--ring-seconds 20] [--count 1] [--interval 1s] [--hangup-on
   missed-call loop ek hi command mein, har call ki progress `[i/N]` ke
   saath live print hoti hai, aakhir mein `done: N/N calls completed`.
   Ctrl+C current call kaat kar loop rok deta hai.
+- `--stop-on-reply` (default true): **auto-stop** — loop chalte hue
+  dusray banday ka koi bhi message aa jaye to current call foran kaat kar
+  loop wahin ruk jata hai, mazeed calls nahi jatin. Matlab maqsad pura,
+  banda chat mein aa gaya. Outcome `reply_received` aur aakhir mein
+  `stopped: peer replied, X/N calls completed` print hota hai. Calls ke
+  darmiyan (interval mein) ya sync slot ke intezaar mein aya reply bhi
+  loop rok deta hai. Loop shuru honay se pehle ke puranay (offline
+  backlog walay) messages loop nahi rokte. Band karna ho to
+  `--stop-on-reply=false`, phir poora `--count` ring hoga chahe reply
+  aa jaye.
 - `--hangup-on-answer` (default true): uthate hi kaat do.
 - **Sync daemon chal raha ho to call usi ko delegate hoti hai** (section
   3): sync process connect honay se pehle meowcaller hook lagata hai, is
@@ -42,7 +52,8 @@ wacli call <number> [--ring-seconds 20] [--count 1] [--interval 1s] [--hangup-on
   warning de kar chalta rehta hai, sirf call delegation band hoti hai.
 - Daemon na chal raha ho to command khud store lock le kar connect karti
   hai (pehli ring se pehle kuch seconds lagte hain).
-- Outcomes: `answered`, `timeout`, `ended`, `interrupted`. `--json` par
+- Outcomes: `answered`, `timeout`, `ended`, `interrupted`,
+  `reply_received`. `--json` par
   har event NDJSON (`index`/`total` ke saath).
 - Hadd: sandbox mein UDP blocked hai, is liye answered call "connecting"
   par rehti hai, audio nahi hota. Ring asal phone par jati hai.

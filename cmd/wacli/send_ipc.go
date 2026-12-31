@@ -117,6 +117,7 @@ type sendDelegateRequest struct {
 	// single response every other kind gets.
 	RingSeconds    int   `json:"ring_seconds,omitempty"`
 	HangupOnAnswer *bool `json:"hangup_on_answer,omitempty"`
+	StopOnReply    *bool `json:"stop_on_reply,omitempty"`
 	CallCount      int   `json:"call_count,omitempty"`
 	CallIntervalMS int64 `json:"call_interval_ms,omitempty"`
 }

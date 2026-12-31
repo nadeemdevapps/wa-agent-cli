@@ -22,7 +22,10 @@ upstream credit belongs to its authors). It adds, in the CLI and in
 - **Outbound missed-call loop** — `wacli call <number> --count N`
   places 1:1 voice-call signaling (ring, then hang up; no audio),
   delegated to the running sync daemon so ringing never blocks
-  message sync. See [docs/call.md](docs/call.md).
+  message sync. The loop **stops by itself as soon as the peer sends
+  any message** (`--stop-on-reply`, on by default): the current call
+  is hung up and no further calls are placed. See
+  [docs/call.md](docs/call.md).
 - **Batch send** — `wacli send batch` sends many messages to one
   chat in a single session with pacing and end validation.
 - **`wacli chats delete`** — deletes a chat on the phone and all
@@ -61,14 +64,34 @@ configuration.
 
 ### Minimal setup
 
+Prerequisites: Go 1.27 or newer and a C compiler (gcc/clang). The
+binary is still called `wacli`.
+
 ```sh
 git clone https://github.com/nadeemdevapps/wa-agent-cli.git
 cd wa-agent-cli
 CGO_ENABLED=1 CGO_CFLAGS="-Wno-error=missing-braces" \
   go build -tags sqlite_fts5 -o wacli ./cmd/wacli
-./wacli auth                 # pair as a linked device
-./wacli sync --follow        # keep the local store current
+./wacli auth                 # pair as a linked device (QR or phone code)
+./wacli sync --follow        # keep the local store current; leave running
 ```
+
+In a second terminal, verify and try the basics:
+
+```sh
+./wacli doctor
+./wacli --json messages list --limit 5
+./wacli send text --to +15551234567 --message "hello"
+./wacli call +15551234567 --ring-seconds 6 --count 5   # missed-call loop, stops on reply
+```
+
+While `sync --follow` runs, sends, edits, deletes and calls delegate
+to its live connection automatically. Keep the phone's WhatsApp
+opening at least every 14 days or the linked device is dropped.
+Session files in the store directory are equivalent to your account
+login: never commit, share or back them up to shared folders.
+
+### Agent helpers (optional)
 
 For the agent helpers, copy
 `scripts/whatsapp-approval/tiers.example.json` to
@@ -82,6 +105,18 @@ overridable per file via the env vars documented in each README).
 
 The upstream README follows; note its install instructions
 (Homebrew, releases) install upstream wacli, not wa-agent-cli.
+
+### Where to read more
+
+| Doc | What it covers |
+| --- | --- |
+| [docs/fork-features.md](docs/fork-features.md) | Every wa-agent-cli feature in detail |
+| [docs/call.md](docs/call.md) | Missed-call loop, `--stop-on-reply`, delegation |
+| [docs/quickstart.md](docs/quickstart.md) | Pairing, accounts, first commands |
+| [docs/sync.md](docs/sync.md) | Sync daemon, storage, webhooks |
+| [docs/send.md](docs/send.md) | Sending, batch send, media |
+| [scripts/whatsapp-alert/README.md](scripts/whatsapp-alert/README.md) | Alert listener setup |
+| [scripts/whatsapp-approval/README.md](scripts/whatsapp-approval/README.md) | Draft-and-approval queue, live window |
 
 ## Install
 

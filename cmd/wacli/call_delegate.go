@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/openclaw/wacli/internal/app"
@@ -15,6 +16,7 @@ import (
 	"github.com/openclaw/wacli/internal/wa"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 )
 
 // Delegated voice calls: when `sync --follow` owns the store lock, the
@@ -55,7 +57,10 @@ type callService struct {
 	place     func(ctx context.Context, target string) (callHandle, error)
 	own       func() []types.JID
 	connected func() bool
-	slot      chan struct{}
+	// watchReply arms the stop-on-reply watcher for one target; the
+	// returned channel closes when the peer sends any message.
+	watchReply func(target types.JID) (<-chan struct{}, func())
+	slot       chan struct{}
 }
 
 func newCallService(caller *meowcaller.Client, rawWA *whatsmeow.Client) *callService {
@@ -67,7 +72,10 @@ func newCallService(caller *meowcaller.Client, rawWA *whatsmeow.Client) *callSer
 			return []types.JID{rawWA.Store.GetJID(), rawWA.Store.GetLID()}
 		},
 		connected: rawWA.IsConnected,
-		slot:      make(chan struct{}, 1),
+		watchReply: func(target types.JID) (<-chan struct{}, func()) {
+			return watchPeerReply(rawWA, target)
+		},
+		slot: make(chan struct{}, 1),
 	}
 }
 
@@ -126,11 +134,16 @@ func (s *callService) validateCallDelegateRequest(req sendDelegateRequest) (type
 	if req.HangupOnAnswer != nil {
 		hangupOnAnswer = *req.HangupOnAnswer
 	}
+	stopOnReply := true
+	if req.StopOnReply != nil {
+		stopOnReply = *req.StopOnReply
+	}
 	return toJID, callLoopOptions{
 		count:          count,
 		ringFor:        time.Duration(req.RingSeconds) * time.Second,
 		interval:       interval,
 		hangupOnAnswer: hangupOnAnswer,
+		stopOnReply:    stopOnReply,
 	}, nil
 }
 
@@ -154,6 +167,13 @@ func (s *callService) serveCall(ctx context.Context, conn net.Conn, req sendDele
 	if s.connected != nil && !s.connected() {
 		fail(0, errors.New("sync is not connected to WhatsApp right now; try again once it reconnects"))
 		return
+	}
+	if opts.stopOnReply && s.watchReply != nil {
+		// Arm before queueing: a reply that lands while this loop waits
+		// for the slot still stops it before the first ring.
+		replyCh, stopWatching := s.watchReply(toJID)
+		defer stopWatching()
+		opts.replyCh = replyCh
 	}
 	// One call loop at a time. Queueing shares the caller's deadline, so
 	// a request still queued when its caller gives up is refused rather
@@ -251,4 +271,48 @@ func delegateCall(ctx context.Context, flags *rootFlags, req sendDelegateRequest
 			})
 		}
 	}
+}
+
+// watchPeerReply closes the returned channel the first time the peer
+// sends any message after the watcher is armed. It matches both the
+// phone JID and the LID form of the target (incoming messages may
+// carry either), ignores our own messages, and ignores messages
+// timestamped before arming so an offline backlog delivered on
+// connect does not stop a fresh loop. The returned func unregisters
+// the handler.
+func watchPeerReply(rawWA *whatsmeow.Client, target types.JID) (<-chan struct{}, func()) {
+	armedAt := time.Now()
+	ids := map[types.JID]bool{target.ToNonAD(): true}
+	// Resolve the alternate identity (phone <-> LID) best-effort; a
+	// miss only means that form will not match.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if target.Server == types.DefaultUserServer {
+		if lid, err := rawWA.Store.LIDs.GetLIDForPN(ctx, target.ToNonAD()); err == nil && !lid.IsEmpty() {
+			ids[lid.ToNonAD()] = true
+		}
+	} else if pn, err := rawWA.Store.LIDs.GetPNForLID(ctx, target.ToNonAD()); err == nil && !pn.IsEmpty() {
+		ids[pn.ToNonAD()] = true
+	}
+	ch := make(chan struct{})
+	var once sync.Once
+	handlerID := rawWA.AddEventHandler(func(evt any) {
+		if isPeerReply(ids, armedAt, evt) {
+			once.Do(func() { close(ch) })
+		}
+	})
+	return ch, func() { rawWA.RemoveEventHandler(handlerID) }
+}
+
+// isPeerReply reports whether evt is a fresh incoming message from
+// one of the peer identities in ids.
+func isPeerReply(ids map[types.JID]bool, armedAt time.Time, evt any) bool {
+	msg, ok := evt.(*events.Message)
+	if !ok || msg.Info.IsFromMe {
+		return false
+	}
+	if msg.Info.Timestamp.Before(armedAt.Add(-5 * time.Second)) {
+		return false
+	}
+	return ids[msg.Info.Sender.ToNonAD()] || ids[msg.Info.Chat.ToNonAD()]
 }

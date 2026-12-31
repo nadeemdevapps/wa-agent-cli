@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
@@ -330,5 +331,126 @@ func TestCallServiceFromUnconnectedClient(t *testing.T) {
 	svc := newCallService(caller, wa)
 	if svc.connected() {
 		t.Fatal("unconnected client reported connected")
+	}
+}
+
+func TestRunCallLoopStopsOnReplyDuringCall(t *testing.T) {
+	replyCh := make(chan struct{})
+	fake := &fakeCall{id: "c", phase: meowcaller.CallPhaseRinging, endOnHangup: true}
+	placed := 0
+	place := func(context.Context) (callHandle, error) {
+		placed++
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			close(replyCh)
+		}()
+		return fake, nil
+	}
+	var events []callEvent
+	opts := callLoopOptions{count: 5, ringFor: time.Hour, interval: time.Millisecond, hangupOnAnswer: true, stopOnReply: true, replyCh: replyCh}
+	completed, err := runCallLoop(context.Background(), place, opts, func(ev callEvent) { events = append(events, ev) })
+	if err != nil {
+		t.Fatalf("runCallLoop: %v", err)
+	}
+	if completed != 1 || placed != 1 {
+		t.Fatalf("completed=%d placed=%d, want 1/1 (reply must stop the loop)", completed, placed)
+	}
+	if fake.hangups != 1 {
+		t.Fatalf("hangups = %d, want 1 (current call hung up on reply)", fake.hangups)
+	}
+	var ended, stopped *callEvent
+	for i := range events {
+		switch events[i].event {
+		case "ended":
+			ended = &events[i]
+		case "stopped":
+			stopped = &events[i]
+		}
+	}
+	if ended == nil || ended.outcome != "reply_received" {
+		t.Fatalf("ended = %+v, want outcome reply_received", ended)
+	}
+	if stopped == nil || stopped.completed != 1 || stopped.total != 5 || stopped.reason != "reply_received" {
+		t.Fatalf("stopped = %+v, want stopped 1/5 reply_received", stopped)
+	}
+}
+
+func TestRunCallLoopStopsOnReplyBeforeFirstCall(t *testing.T) {
+	replyCh := make(chan struct{})
+	close(replyCh)
+	placed := 0
+	place := func(context.Context) (callHandle, error) {
+		placed++
+		return &fakeCall{id: "c", endOnHangup: true}, nil
+	}
+	var events []callEvent
+	opts := callLoopOptions{count: 5, ringFor: time.Second, hangupOnAnswer: true, stopOnReply: true, replyCh: replyCh}
+	completed, err := runCallLoop(context.Background(), place, opts, func(ev callEvent) { events = append(events, ev) })
+	if err != nil {
+		t.Fatalf("runCallLoop: %v", err)
+	}
+	if completed != 0 || placed != 0 {
+		t.Fatalf("completed=%d placed=%d, want 0/0 (no ring after reply)", completed, placed)
+	}
+	if len(events) != 1 || events[0].event != "stopped" {
+		t.Fatalf("events = %+v, want one stopped event", events)
+	}
+}
+
+func TestRunCallLoopStopsOnReplyDuringInterval(t *testing.T) {
+	replyCh := make(chan struct{})
+	placed := 0
+	place := func(context.Context) (callHandle, error) {
+		placed++
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			close(replyCh)
+		}()
+		return &fakeCall{id: "c", phase: meowcaller.CallPhaseCalling, endOnHangup: true}, nil
+	}
+	var events []callEvent
+	opts := callLoopOptions{count: 5, ringFor: 10 * time.Millisecond, interval: time.Hour, hangupOnAnswer: true, stopOnReply: true, replyCh: replyCh}
+	completed, err := runCallLoop(context.Background(), place, opts, func(ev callEvent) { events = append(events, ev) })
+	if err != nil {
+		t.Fatalf("runCallLoop: %v", err)
+	}
+	if completed != 1 || placed != 1 {
+		t.Fatalf("completed=%d placed=%d, want 1/1 (reply in interval stops loop)", completed, placed)
+	}
+	last := events[len(events)-1]
+	if last.event != "stopped" || last.completed != 1 {
+		t.Fatalf("last event = %+v, want stopped completed=1", last)
+	}
+}
+
+func TestIsPeerReply(t *testing.T) {
+	peer := types.NewJID("15551234567", types.DefaultUserServer)
+	peerLID := types.NewJID("123456789012345", types.HiddenUserServer)
+	other := types.NewJID("15557654321", types.DefaultUserServer)
+	ids := map[types.JID]bool{peer: true, peerLID: true}
+	armedAt := time.Now()
+	mk := func(sender, chat types.JID, fromMe bool, ts time.Time) *events.Message {
+		return &events.Message{Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Sender: sender, Chat: chat, IsFromMe: fromMe},
+			Timestamp:     ts,
+		}}
+	}
+	cases := []struct {
+		name string
+		evt  any
+		want bool
+	}{
+		{"peer phone", mk(peer, peer, false, armedAt), true},
+		{"peer lid", mk(peerLID, peerLID, false, armedAt), true},
+		{"peer device part", mk(types.JID{User: peer.User, Device: 3, Server: peer.Server}, peer, false, armedAt), true},
+		{"own message", mk(peer, peer, true, armedAt), false},
+		{"other person", mk(other, other, false, armedAt), false},
+		{"old backlog", mk(peer, peer, false, armedAt.Add(-time.Hour)), false},
+		{"not a message", &events.Receipt{}, false},
+	}
+	for _, tc := range cases {
+		if got := isPeerReply(ids, armedAt, tc.evt); got != tc.want {
+			t.Errorf("%s: isPeerReply = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

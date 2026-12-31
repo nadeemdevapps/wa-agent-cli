@@ -11,7 +11,7 @@ a ring/signaling test, not a conversation. For stored call history see
 ## Commands
 
 ```bash
-wacli call <number> [--ring-seconds 20] [--count 1] [--interval 1s] [--hangup-on-answer=true]
+wacli call <number> [--ring-seconds 20] [--count 1] [--interval 1s] [--hangup-on-answer=true] [--stop-on-reply=true]
 ```
 
 - `<number>` is a phone number (common formatting ok) or a user/LID JID
@@ -24,6 +24,15 @@ wacli call <number> [--ring-seconds 20] [--count 1] [--interval 1s] [--hangup-on
   (missed-call loop), printing progress per call (`[2/5] ...` and a final
   `done: 5/5 calls completed`). `--interval` (default 1s, max 60s) pauses
   between calls. Ctrl+C hangs up the current call and stops the loop.
+- `--stop-on-reply` (default true): stop the loop as soon as the peer
+  sends any message. The current call is hung up immediately, no further
+  calls are placed, and the run ends with outcome `reply_received` and a
+  `stopped: peer replied, X/N calls completed` line. This also covers a
+  reply that arrives between calls or while the request waits for the
+  call slot in the sync process. Messages timestamped before the loop
+  started (for example an offline backlog delivered on connect) do not
+  stop it. Pass `--stop-on-reply=false` to ring the full `--count`
+  regardless of replies.
 - `--hangup-on-answer` (default true): hang up the moment the peer answers.
   With `=false` the call stays up (still silent) until the peer ends it, the
   global `--timeout` fires, or you interrupt with Ctrl+C — interrupting
@@ -80,14 +89,15 @@ ended: outcome=answered reason=
 With `--count > 1` each line is prefixed `[i/N]` and a summary line ends
 the run. With `--json`, each event is one NDJSON object on stdout with
 `event` (`calling`, `state`, `peer_accept`, `hangup`, `ended`, plus
-`interrupted`/`summary` for loops), `to`, `call_id`, `index`, `total`,
+`interrupted`/`stopped`/`summary` for loops), `to`, `call_id`, `index`, `total`,
 `ts` (epoch milliseconds), plus `state` on state events and
 `outcome`/`reason` on each `ended` event.
 
 Outcomes: `answered` (peer picked up), `timeout` (no answer within
 `--ring-seconds`), `ended` (peer rejected or hung up first; `reason` carries
 WhatsApp's terminate reason when provided), `interrupted` (Ctrl+C, SIGTERM,
-or `--timeout` before answer). Exit status is 0 for every outcome once a
+or `--timeout` before answer), `reply_received` (the peer sent a message
+and `--stop-on-reply` hung up and stopped the loop). Exit status is 0 for every outcome once a
 call was placed, and non-zero only when no call could be placed (not
 authenticated, lock held by a non-sync process, voice hook unavailable,
 network error) or a later call in a `--count` loop fails to place.
@@ -99,4 +109,5 @@ wacli call 1234567890
 wacli call +1 234-567-890 --ring-seconds 30 --json
 wacli call 1234567890 --hangup-on-answer=false
 wacli call 1234567890 --ring-seconds 6 --count 5 --interval 2s
+wacli call 1234567890 --ring-seconds 6 --count 20 --stop-on-reply=false
 ```

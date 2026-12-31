@@ -39,6 +39,12 @@ type callLoopOptions struct {
 	ringFor        time.Duration
 	interval       time.Duration
 	hangupOnAnswer bool
+	// stopOnReply ends the loop as soon as the peer sends any message:
+	// the missed calls did their job, the peer is back in the chat.
+	// replyCh is closed by the reply watcher when that happens; it is
+	// nil when stopOnReply is off or no watcher could be armed.
+	stopOnReply bool
+	replyCh     <-chan struct{}
 }
 
 func (o callLoopOptions) hangupGrace() time.Duration {
@@ -81,6 +87,7 @@ func newCallCmd(flags *rootFlags) *cobra.Command {
 	var count int
 	var interval time.Duration
 	var hangupOnAnswer bool
+	var stopOnReply bool
 
 	cmd := &cobra.Command{
 		Use:   "call <number>",
@@ -96,7 +103,12 @@ func newCallCmd(flags *rootFlags) *cobra.Command {
 			"up and reports outcome \"timeout\".\n\n" +
 			"--count repeats the call (missed-call loop), pausing --interval\n" +
 			"between calls and printing progress per call; Ctrl+C hangs up the\n" +
-			"current call and stops the loop.\n\n" +
+			"current call and stops the loop. With --stop-on-reply (the\n" +
+			"default) the loop also stops by itself the moment the peer sends\n" +
+			"any message: the missed calls did their job and the peer is back\n" +
+			"in the chat. The current call is hung up and the outcome is\n" +
+			"\"reply_received\". Pass --stop-on-reply=false to ring the full\n" +
+			"--count regardless of replies.\n\n" +
 			"If `wacli sync --follow` is running, the call is delegated to its\n" +
 			"live connection and rings immediately, without stopping sync or\n" +
 			"reconnecting; message sync keeps running during the call. Without\n" +
@@ -122,6 +134,7 @@ func newCallCmd(flags *rootFlags) *cobra.Command {
 				ringFor:        time.Duration(ringSeconds) * time.Second,
 				interval:       interval,
 				hangupOnAnswer: hangupOnAnswer,
+				stopOnReply:    stopOnReply,
 			}
 			return runCall(flags, args[0], opts, cmd.Flags().Changed("timeout"))
 		},
@@ -130,6 +143,7 @@ func newCallCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().IntVar(&count, "count", 1, "place this many calls in a row (max 100)")
 	cmd.Flags().DurationVar(&interval, "interval", time.Second, "pause between calls when --count > 1 (max 60s)")
 	cmd.Flags().BoolVar(&hangupOnAnswer, "hangup-on-answer", true, "hang up as soon as the peer answers")
+	cmd.Flags().BoolVar(&stopOnReply, "stop-on-reply", true, "stop the --count loop as soon as the peer sends any message")
 	return cmd
 }
 
@@ -165,7 +179,7 @@ func (p *callEventPrinter) emit(ev callEvent) {
 		if ev.reason != "" {
 			payload["reason"] = ev.reason
 		}
-		if ev.event == "summary" || ev.event == "interrupted" {
+		if ev.event == "summary" || ev.event == "interrupted" || ev.event == "stopped" {
 			payload["completed"] = ev.completed
 		}
 		if b, err := json.Marshal(payload); err == nil {
@@ -174,7 +188,7 @@ func (p *callEventPrinter) emit(ev callEvent) {
 		return
 	}
 	prefix := ""
-	if ev.total > 1 && ev.event != "summary" && ev.event != "interrupted" {
+	if ev.total > 1 && ev.event != "summary" && ev.event != "interrupted" && ev.event != "stopped" {
 		prefix = fmt.Sprintf("[%d/%d] ", ev.index, ev.total)
 	}
 	switch ev.event {
@@ -196,6 +210,8 @@ func (p *callEventPrinter) emit(ev callEvent) {
 		fmt.Fprintf(os.Stdout, "done: %d/%d calls completed\n", ev.completed, ev.total)
 	case "interrupted":
 		fmt.Fprintf(os.Stdout, "interrupted: %d/%d calls completed\n", ev.completed, ev.total)
+	case "stopped":
+		fmt.Fprintf(os.Stdout, "stopped: peer replied, %d/%d calls completed\n", ev.completed, ev.total)
 	default:
 		fmt.Fprintf(os.Stdout, "%s%s\n", prefix, ev.event)
 	}
@@ -299,10 +315,12 @@ func runCall(flags *rootFlags, target string, opts callLoopOptions, timeoutChang
 			return err
 		}
 		hangupOnAnswer := opts.hangupOnAnswer
+		stopOnReply := opts.stopOnReply
 		completed, derr := delegateCall(ctx, flags, sendDelegateRequest{
 			To:             toJID.String(),
 			RingSeconds:    int(opts.ringFor / time.Second),
 			HangupOnAnswer: &hangupOnAnswer,
+			StopOnReply:    &stopOnReply,
 			CallCount:      opts.count,
 			CallIntervalMS: durationMillis(opts.interval),
 		}, printer.emit)
@@ -340,6 +358,14 @@ func runCall(flags *rootFlags, target string, opts callLoopOptions, timeoutChang
 	if err := caller.HookError(); err != nil {
 		return fmt.Errorf("voice calling unavailable: %w", err)
 	}
+	if opts.stopOnReply {
+		// Arm the reply watcher before connecting so a message that
+		// arrives with the connect backlog still stops the loop; the
+		// watcher ignores messages timestamped before it was armed.
+		replyCh, stopWatching := watchPeerReply(rawWA, toJID)
+		defer stopWatching()
+		opts.replyCh = replyCh
+	}
 	// Detached socket: SIGINT/SIGTERM/--timeout cancels ctx, and the
 	// <terminate> hangup that follows must still reach the peer, so the
 	// websocket must not be closed by that cancellation. closeApp
@@ -372,13 +398,32 @@ func runCallLoop(
 	emit func(callEvent),
 ) (int, error) {
 	completed := 0
+	replyArrived := func() bool {
+		if opts.replyCh == nil {
+			return false
+		}
+		select {
+		case <-opts.replyCh:
+			return true
+		default:
+			return false
+		}
+	}
 	for i := 1; i <= opts.count; i++ {
+		if replyArrived() {
+			emit(callEvent{event: "stopped", index: i - 1, total: opts.count, reason: "reply_received", completed: completed})
+			return completed, nil
+		}
 		if i > 1 && opts.interval > 0 {
 			timer := time.NewTimer(opts.interval)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				emit(callEvent{event: "interrupted", index: i - 1, total: opts.count, completed: completed})
+				return completed, nil
+			case <-opts.replyCh:
+				timer.Stop()
+				emit(callEvent{event: "stopped", index: i - 1, total: opts.count, reason: "reply_received", completed: completed})
 				return completed, nil
 			case <-timer.C:
 			}
@@ -398,6 +443,10 @@ func runCallLoop(
 			if opts.count > 1 {
 				emit(callEvent{event: "interrupted", index: i, total: opts.count, completed: completed})
 			}
+			return completed, nil
+		}
+		if outcome == "reply_received" {
+			emit(callEvent{event: "stopped", index: i, total: opts.count, reason: "reply_received", completed: completed})
 			return completed, nil
 		}
 	}
@@ -529,6 +578,10 @@ func waitForCallOutcome(
 				continue
 			}
 			return "timeout", hangupAndWait("ring timeout")
+		case <-opts.replyCh:
+			// The peer is back in the chat; ringing on would be noise.
+			// Hang up now and let the loop stop.
+			return "reply_received", hangupAndWait("reply received")
 		case <-ctx.Done():
 			if answered {
 				return "answered", hangupAndWait("interrupted")
