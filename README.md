@@ -1,10 +1,10 @@
-# wacli — WhatsApp from your terminal
+# wa-agent-cli — WhatsApp agent from your terminal
 
 ![wacli banner](docs/assets/readme-banner.jpg)
 
-[![CI](https://img.shields.io/github/actions/workflow/status/nadeemdevapps/wacli-call/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/nadeemdevapps/wacli-call/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/nadeemdevapps/wa-agent-cli/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/nadeemdevapps/wa-agent-cli/actions/workflows/ci.yml)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-blue?style=flat-square)](https://github.com/openclaw/wacli/releases/latest)
-[![License](https://img.shields.io/github/license/nadeemdevapps/wacli-call?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/github/license/nadeemdevapps/wa-agent-cli?style=flat-square)](LICENSE)
 [![Homebrew](https://img.shields.io/badge/Homebrew-openclaw%2Ftap-orange?style=flat-square)](https://github.com/openclaw/homebrew-tap)
 [![Docs](https://img.shields.io/badge/docs-wacli.sh-blue?style=flat-square)](https://wacli.sh)
 
@@ -12,11 +12,12 @@
 
 > `wacli` uses the WhatsApp Web protocol through [`whatsmeow`](https://github.com/tulir/whatsmeow). It is not affiliated with WhatsApp or Meta.
 
-## About this fork
+## About this project
 
-This repository is a fork of [openclaw/wacli](https://github.com/openclaw/wacli)
-(MIT licensed; all upstream credit belongs to its authors). It tracks
-upstream and adds, in the CLI and in `scripts/`:
+`wa-agent-cli` is an independent project built on
+[openclaw/wacli](https://github.com/openclaw/wacli) (MIT licensed; all
+upstream credit belongs to its authors). It adds, in the CLI and in
+`scripts/`:
 
 - **Outbound missed-call loop** — `wacli call <number> --count N`
   places 1:1 voice-call signaling (ring, then hang up; no audio),
@@ -26,6 +27,8 @@ upstream and adds, in the CLI and in `scripts/`:
   chat in a single session with pacing and end validation.
 - **`wacli chats delete`** — deletes a chat on the phone and all
   linked devices, not just locally.
+- **Message edit** — edit your own sent messages from the CLI,
+  delegated to the running sync daemon.
 - **Sync reliability supervisor** (`scripts/whatsapp-daemon/`) —
   keeps `sync --follow` connected, restarts it on sustained
   disconnect/stale state, systemd unit included.
@@ -56,11 +59,11 @@ configuration.
 > it only on your own account, at your own risk. Not affiliated
 > with WhatsApp or Meta.
 
-### Minimal fork setup
+### Minimal setup
 
 ```sh
-git clone https://github.com/nadeemdevapps/wacli-call.git
-cd wacli-call
+git clone https://github.com/nadeemdevapps/wa-agent-cli.git
+cd wa-agent-cli
 CGO_ENABLED=1 CGO_CFLAGS="-Wno-error=missing-braces" \
   go build -tags sqlite_fts5 -o wacli ./cmd/wacli
 ./wacli auth                 # pair as a linked device
@@ -78,7 +81,7 @@ install the systemd units with the `install-*.sh` scripts under
 overridable per file via the env vars documented in each README).
 
 The upstream README follows; note its install instructions
-(Homebrew, releases) install upstream wacli, not this fork.
+(Homebrew, releases) install upstream wacli, not wa-agent-cli.
 
 ## Install
 

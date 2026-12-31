@@ -1,4 +1,4 @@
-# Fork features (nadeemdevapps/wacli-call)
+# wa-agent-cli features (nadeemdevapps/wa-agent-cli)
 
 Ye fork upstream [openclaw/wacli](https://github.com/openclaw/wacli) par
 based hai. Upstream se jo extra features add hue hain, un ki mukammal
@@ -301,8 +301,8 @@ wacli chats delete --chat CHAT [--pick N] [--delete-media] [--json]
 ## Kahin aur clone kar ke continue karna
 
 ```bash
-git clone https://github.com/nadeemdevapps/wacli-call.git
-cd wacli-call
+git clone https://github.com/nadeemdevapps/wa-agent-cli.git
+cd wa-agent-cli
 git remote add upstream https://github.com/openclaw/wacli.git  # updates ke liye
 pnpm build            # binary dist/wacli (sqlite_fts5 tag ke saath)
 ./dist/wacli auth --phone <apna-number>   # pair karo, code phone mein daalo
