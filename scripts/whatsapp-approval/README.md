@@ -45,7 +45,43 @@ hash) se pehchani jati hai. Match **exact** hai: partial/substring
 naam match nahi hota, aur generic rishta-alfaaz (`Bhai`, `Mama`,
 `Ammi`, `Abu`, `Papa`, `Behen`) alias ke tor par kabhi match nahi
 hote — ghalat shakhs ko approval_only/draft mein daalna sab se bara
-risk hai. Saved naam badle to `tiers.json` update karo.
+risk hai.
+
+### Naam badalne se tier na toote — chat fingerprint
+
+Saved naam sirf label hai; owner aksar naam/emoji badal deta hai, aur
+sirf naam par match ho to close contact chup chaap `alert_only` mein
+gir jata hai (approval-only hifazat aur main-chat routing dono khatam).
+Hal: tier entry mein `chat_hash` rakho — chat ki andar wali ID ka
+one-way fingerprint, `sha256(jid)[:16]`. ID khud number se banti hai
+lekin fingerprint se number wapas nahi nikal sakta, is liye number
+kahin record nahi hota; wohi chat dobara aye to wohi fingerprint
+banta hai aur pehchan pakki rehti hai, naam jo bhi ho. Alert payload
+mein bhi `chat_hash` aata hai, agent `tier --chat-hash` se resolve
+karta hai. `"important": true` wali entry ko listener fingerprint se
+pehchan kar short (15s) debounce deta hai — naam-wala
+`WACLI_ALERT_IMPORTANT_NAMES` sirf fallback hai.
+
+Fingerprint nikaalna (number print/record kiye baghair, sirf hash
+tiers.json mein likho):
+
+```bash
+python3 - <<'EOF'
+import hashlib, sqlite3, os
+conn = sqlite3.connect("file:" + os.path.expanduser(
+    "~/.local/state/wacli/wacli.db") + "?mode=ro", uri=True)
+# Purana exact saved naam do; ek se zyada chat mile to ruk jao.
+rows = conn.execute(
+    "SELECT DISTINCT chat_jid FROM messages WHERE chat_name = ?",
+    ("OLD SAVED NAME",)).fetchall()
+assert len(rows) == 1, rows
+print(hashlib.sha256(rows[0][0].encode()).hexdigest()[:16])
+EOF
+```
+
+Hash sirf DM chat ko do: resolution mein hash match group check se
+pehle hai, group ko hash dena usay ghalti se draft/approval tier de
+sakta hai.
 
 | Tier | Kis ke liye | Rule |
 |---|---|---|

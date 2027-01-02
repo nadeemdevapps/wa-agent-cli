@@ -96,8 +96,12 @@ login: never commit, share or back them up to shared folders.
 For the agent helpers, copy
 `scripts/whatsapp-approval/tiers.example.json` to
 `~/.local/state/whatsapp-agent/tiers.json` and edit the exact saved
-names, set `WACLI_ALERT_IMPORTANT_NAMES` to your own important
-contacts (comma-separated exact saved names; empty by default), and
+names. For a close contact whose saved name changes often, put the
+chat fingerprint (`chat_hash`, a one-way hash of the chat ID — the
+number itself is never recorded) in their tier entry so the tier
+survives renames; see `scripts/whatsapp-approval/README.md`.
+`WACLI_ALERT_IMPORTANT_NAMES` (comma-separated exact saved names;
+empty by default) remains as a fallback. Then
 install the systemd units with the `install-*.sh` scripts under
 `scripts/` (they render paths for your machine; state lives in
 `$WHATSAPP_AGENT_STATE_DIR`, default `~/.local/state/whatsapp-agent`,

@@ -45,6 +45,8 @@ class ListenerTest(unittest.TestCase):
         listener._seen_worker.drain_completed()
         listener._jid_cache.clear()
         listener._live_cache.update(mtime=None, data=None)
+        listener.TIERS_CANDIDATES = [os.path.join(d, "tiers.json")]
+        listener._important_cache.update(mtime=None, hashes=set())
         listener._reset_own_cache()
         self.conn = sqlite3.connect(listener.DB)
         self.conn.executescript("""
@@ -185,6 +187,26 @@ class ListenerTest(unittest.TestCase):
         self.add(chat=OTHER, chat_name="Friend One", text="dm hello")
         self.assertEqual(self.scan_flush(), 1)
         self.assertIsNone(self.queue()[0]["group"])
+
+    def test_important_by_fingerprint_survives_rename(self):
+        # tiers.json mein sirf fingerprint + important; saved naam
+        # bilkul naya hai, naam fallback mein bhi nahi.
+        with open(listener.TIERS_CANDIDATES[0], "w") as f:
+            json.dump({"contacts": [{
+                "name": "Close Contact", "tier": "approval_only",
+                "important": True,
+                "chat_hash": listener.chat_key(OTHER)}]}, f)
+        self.add(chat=OTHER, chat_name="✨", sender="✨", text="hello")
+        listener.scan(self.conn, self.state, now=NOW)
+        (pending,) = self.state["pending"].values()
+        self.assertTrue(pending["important"])
+        self.assertEqual(pending["deadline"],
+                         NOW + listener.IMPORTANT_DEBOUNCE_SECS)
+        self.assertEqual(listener.flush_due(
+            self.conn, self.state, now=NOW + 10_000), 1)
+        (a,) = self.queue()
+        self.assertEqual(a["chat_hash"], listener.chat_key(OTHER))
+        self.assertNotIn(OTHER, json.dumps(a))  # JID/number nahi
 
     def test_own_identity_fallback_from_messages(self):
         os.remove(listener.SESSION_DB)

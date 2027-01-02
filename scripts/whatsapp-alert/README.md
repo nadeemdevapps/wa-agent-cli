@@ -48,9 +48,17 @@ hai. Baqi paths env vars se badle ja sakte hain (`WACLI_DB`,
 
 ## Debounce (2026-12-24, owner-approved)
 
-Alert foran nahi jata: aam chat 45s, important contacts
-(`WACLI_ALERT_IMPORTANT_NAMES` mein owner ke diye exact saved naam;
-default khaali, number kabhi record nahi) 15s.
+Alert foran nahi jata: aam chat 45s, important contacts 15s.
+Important pehchan ka pakka tareeka `tiers.json` entry ka
+`"important": true` + `chat_hash` hai — chat ID ka one-way
+fingerprint (`sha256(jid)[:16]`), jo saved naam badalne se nahi
+toot-ta aur number kahin record nahi hota (detail:
+`scripts/whatsapp-approval/README.md`). Listener tiers file
+`WACLI_TIERS_FILE` se, warna script ke saath wali ya state dir
+(`$WHATSAPP_AGENT_STATE_DIR`) wali `tiers.json` se parhta hai.
+`WACLI_ALERT_IMPORTANT_NAMES` (exact saved naam, default khaali)
+sirf fallback hai. Har alert mein `chat_hash` bhi jata hai taake
+agent tier/routing naam ke bajaye fingerprint se resolve kare.
 Naya message timer reset karta hai, pehle message se max 2 minute cap,
 ek chat ke kai messages ek batched alert mein jate hain. Window mein
 owner khud reply kar de ya message seen kar le to alert bilkul cancel.

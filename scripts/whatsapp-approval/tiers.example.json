@@ -1,5 +1,5 @@
 {
- "_comment": "Copy to whatsapp-agent/tiers.json and edit names. Never put a phone number or JID here. Matching is EXACT saved name only; generic words (Bhai/Mama/Ammi/Abu/Papa/Behen) never match as aliases. Group check runs before any sender-name match. Unknown/business senders are alert_only, and the default is alert_only too — draft tier only for contacts listed here by exact saved name. Optional flags: dashboard_excluded (main chat only, never dashboard), live_allowed (live window without --force).",
+ "_comment": "Copy to whatsapp-agent/tiers.json and edit names. Never put a phone number or JID here. Identity: chat_hash first (one-way fingerprint of the chat ID, sha256(jid)[:16] — survives saved-name changes, number is never recorded), exact saved name as fallback; generic words (Bhai/Mama/Ammi/Abu/Papa/Behen) never match as aliases. Give chat_hash only to DM chats (hash match runs before the group check). Unknown/business senders are alert_only, and the default is alert_only too. Optional flags: important (short alert debounce, matched by chat_hash), dashboard_excluded (main chat only), live_allowed (live window without --force).",
  "version": 2,
  "default_tier": "alert_only",
  "group_default_tier": "alert_only",
@@ -14,9 +14,11 @@
    "name": "Close Contact",
    "aliases": [],
    "tier": "approval_only",
-   "note": "Main-chat managed close contact: never on dashboard; live mode only for this chat (others need --force).",
+   "note": "Main-chat managed close contact: never on dashboard; live mode only for this chat (others need --force). Replace chat_hash with this chat's fingerprint (see README) so renaming the saved contact cannot break the tier.",
    "dashboard_excluded": true,
-   "live_allowed": true
+   "live_allowed": true,
+   "chat_hash": "REPLACE_WITH_FINGERPRINT",
+   "important": true
   },
   {
    "name": "Family Member Exact Saved Name",

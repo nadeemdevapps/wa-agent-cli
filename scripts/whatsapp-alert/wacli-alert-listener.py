@@ -120,6 +120,18 @@ DELEGATE_SOCKET = os.environ.get(
 IMPORTANT_NAMES = [s.strip() for s in
                    os.environ.get("WACLI_ALERT_IMPORTANT_NAMES", "").split(",")
                    if s.strip()]
+# Important pehchan ka pakka tareeka: tiers.json entry mein
+# "important": true + "chat_hash" (chat ID ka one-way fingerprint).
+# Saved naam badalne se ye nahi toot-ta; number/JID kahin record nahi
+# hota. IMPORTANT_NAMES sirf purana naam-wala fallback hai.
+TIERS_FILE = os.environ.get("WACLI_TIERS_FILE", "")
+TIERS_CANDIDATES = [p for p in (
+    TIERS_FILE,
+    os.path.join(BASE, "tiers.json"),
+    os.path.join(os.environ.get(
+        "WHATSAPP_AGENT_STATE_DIR",
+        os.path.expanduser("~/.local/state/whatsapp-agent")),
+        "tiers.json")) if p]
 # Seen kabhi alert/scan ko block na kare (2026-12-28 HIGH fix): seen
 # alag worker thread mein jata hai, flush sirf chhoti grace wait karta
 # hai taake aam case mein seen_receipts alert mein hi aa jaye. Socket
@@ -649,7 +661,36 @@ def load_seen(state):
     state["_seen"] = seen
 
 
-def is_important(sender, chat_name):
+_important_cache = {"mtime": None, "hashes": set()}
+
+
+def important_hashes():
+    """tiers.json se important chats ke fingerprint (mtime cache).
+    File na ho/kharab ho to khaali set — naam fallback phir bhi hai."""
+    path = next((p for p in TIERS_CANDIDATES if os.path.exists(p)), None)
+    if path is None:
+        _important_cache.update(mtime=None, hashes=set())
+        return set()
+    try:
+        mtime = (path, os.stat(path).st_mtime_ns)
+    except OSError:
+        _important_cache.update(mtime=None, hashes=set())
+        return set()
+    if _important_cache["mtime"] != mtime:
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+            hashes = {c["chat_hash"] for c in data.get("contacts", [])
+                      if c.get("important") and c.get("chat_hash")}
+        except (OSError, ValueError, AttributeError):
+            hashes = set()
+        _important_cache.update(mtime=mtime, hashes=hashes)
+    return _important_cache["hashes"]
+
+
+def is_important(sender, chat_name, key=""):
+    if key and key in important_hashes():
+        return True
     hay = f"{sender} {chat_name or ''}"
     return any(name in hay for name in IMPORTANT_NAMES)
 
@@ -776,7 +817,7 @@ def scan(conn, state, now=None, seen_runner=None):
         sender = (row["sender_name"] or row["chat_name"] or "Unknown").strip() or "Unknown"
         if sum(ch.isdigit() for ch in sender) >= 7:
             sender = "Unknown"  # unsaved contact ka number naam ki jagah aa sakta hai
-        important = is_important(sender, row["chat_name"])
+        important = is_important(sender, row["chat_name"], key)
         wait = 0.0 if is_live else (
             IMPORTANT_DEBOUNCE_SECS if important else DEBOUNCE_SECS)
         p = pending.get(key)
@@ -1000,6 +1041,7 @@ def flush_due(conn, state, now=None, seen_runner=None):
             "ts": p["ts"],
             "time_pkt": time_pkt(p["ts"]),
             "sender": p["sender"],
+            "chat_hash": key,
             "preview": p["previews"][-1] if p["previews"] else "[message]",
             "previews": p["previews"],
             "quoted": p.get("quoted"),

@@ -263,8 +263,14 @@ karta hai, approve par hi typing pipeline (section 5) se jata hai.
   emotional par draft bhi owner ki hidayat ke baghair nahi, TTL 6h),
   `draft` (default DM — alert + draft, approve/edit/reject, TTL 12h),
   `alert_only` (groups, unknown sender — sirf alert, `add` refuse
-  karta hai). Resolution: hash entry → naam entry → group default →
-  unknown sender → default.
+  karta hai). Resolution: hash entry → group check → own-number guard
+  → exact naam entry → unknown sender → default. `chat_hash` chat ID
+  ka one-way fingerprint hai (`sha256(jid)[:16]`): saved naam/emoji
+  badalne par bhi tier aur routing sahi rehti hai, number kabhi
+  record nahi hota. `"important": true` + `chat_hash` wali entry ko
+  alert listener fingerprint se pehchan kar 15s debounce deta hai;
+  har alert payload mein `chat_hash` jata hai. Tareeka:
+  `scripts/whatsapp-approval/README.md`.
 - **Queue (`approval-queue.jsonl`, 0600, lock + atomic rewrite):** ek
   line = ek draft (`aq-xxxxxx`, chat naam, incoming previews/quoted,
   draft bubbles, revision, expiry, history). Status:
