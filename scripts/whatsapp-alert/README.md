@@ -12,11 +12,14 @@ nahi aata, is liye real-time alert do hisson mein hai:
    backlog alert nahi hota, duplicate nahi aata.
 2. **an agent hook (e.g. `whatsapp-message-alert`)** (tool hook, code nahi) —
    `hook-queue-check.sh` har 5 second queue check karta hai; naya alert ho
-   to agent jaagta hai. Routing (2026-12-28): routine drafts/alerts ek
-   dedicated side chat mein jate hain jahan owner "bhej do / edit /
-   reject" kehta hai; ek important contact hamesha main chat mein
-   manage hota hai, us ka kuch side chat mein nahi jata; urgent items
-   (session revoke, live failure) bhi main chat mein. Deployed hook ka
+   to agent jaagta hai. Routing (2027-01-02, on-demand): routine
+   drafts approval queue mein record hote hain lekin khud se kahin
+   forward nahi hote — na side chat, na main chat. Owner jab side
+   chat mein mange to wahan pending drafts/unanswered chats compact
+   card mein dikhte hain aur owner "bhej do / edit / reject" kehta
+   hai; ek important contact hamesha main chat mein manage hota hai,
+   us ka kuch side chat mein nahi jata; urgent items (session
+   revoke, live failure) bhi main chat mein. Deployed hook ka
    prompt personal hota hai (asli naam/chat ids ke saath), is liye repo
    mein sirf generic template hai: `hook-prompt.txt` (pehli line
    `HOOK_PROMPT_VERSION:` marker, placeholders `<SIDE_CHAT_ID>`,

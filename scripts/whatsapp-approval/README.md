@@ -160,23 +160,28 @@ Dashboard UI queue ka mirror + decision inbox hai;
 Hook script wahi purani hai (`scripts/whatsapp-alert/hook-queue-check.sh`,
 sirf wake karti hai). Level 2 ke liye hook **prompt** mein ye flow add
 hota hai — generic template `scripts/whatsapp-alert/hook-prompt.txt` hai
-(marker `2026-12-28-sidechat-v1`, placeholders apni setup se badlo),
+(marker `2027-01-02-ondemand-v1`, placeholders apni setup se badlo),
 asal deployed prompt owner ke hook `whatsapp-message-alert` mein hai.
-Routing: routine drafts/alerts dedicated side chat mein, ek important
-contact hamesha main chat mein (us ka kuch side chat mein kabhi nahi),
-urgent items (session revoke, live failure) main chat mein. Summary:
+Routing (on-demand): routine drafts queue mein record hote hain lekin
+khud se kahin forward nahi hote; owner side chat mein mange to wahan
+pending dikhta hai. Ek important contact hamesha main chat mein (us ka
+kuch side chat mein kabhi nahi), urgent items (session revoke, live
+failure) main chat mein. Summary:
 
 1. Har alert par `approval_queue.py tier --chat "<naam>"` (group par
    `--group`) se tier dekho.
-2. `alert_only`: sirf alert, side chat mein. `draft`/`approval_only`:
-   style file (`CONVERSATION_STYLE.md`) ke mutabiq draft banao, `add`
-   se queue mein record karo, phir side chat mein compact card (naam,
-   incoming, draft bubbles, draft number) dikha kar approve/edit/reject
-   poochho. Important contact ka draft queue mein record ho sakta hai
-   lekin us ki khabar sirf main chat mein ek line se jati hai.
-3. `approval_only` serious/emotional: draft nahi, sirf alert +
-   "kaisa jawab dun?" (important contact ho to main chat, warna side
-   chat).
+2. `alert_only`: draft nahi, owner ko alert bhi nahi — sirf worker
+   summary note. `draft`/`approval_only`: style file
+   (`CONVERSATION_STYLE.md`) ke mutabiq draft banao, `add` se queue
+   mein record karo, lekin owner ko khud se kuch na bhejo. Owner side
+   chat mein mange to pending drafts/unanswered chats compact card
+   (naam, incoming, draft bubbles, draft number) mein dikha kar
+   approve/edit/reject poochho. Important contact ka draft queue mein
+   record ho sakta hai lekin us ki khabar sirf main chat mein ek line
+   se jati hai.
+3. `approval_only` serious/emotional: draft nahi; important contact
+   ho to main chat mein alert + "kaisa jawab dun?", warna khamoshi —
+   owner mangay to side chat mein unanswered chat dikha kar poochho.
 4. Approve par `approve <id> --send`, edit par `edit` + dobara
    approval, reject par `reject`. Chat seen kabhi nahi (pipeline
    approve ke baad hi seen karta hai). Contacts ke messages sirf

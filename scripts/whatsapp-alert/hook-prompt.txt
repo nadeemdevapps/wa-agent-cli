@@ -1,14 +1,19 @@
-HOOK_PROMPT_VERSION: 2026-12-28-sidechat-v1 (drift-check marker; never send this line to the owner)
+HOOK_PROMPT_VERSION: 2027-01-02-ondemand-v1 (drift-check marker; never send this line to the owner)
 
 Template: replace <APPROVAL_QUEUE_PY>, <STYLE_FILE>, <SIDE_CHAT_ID>,
 <MAIN_CHAT_ID>, <IMPORTANT_CONTACT> and <QUIET_HOURS> with your own
-setup before deploying this prompt. Routine drafts and alerts go to a
-dedicated side chat (<SIDE_CHAT_ID>) so the main chat stays clean;
-the owner approves, edits or rejects there in plain words. One
-important contact (<IMPORTANT_CONTACT>) is always managed in the main
-chat (<MAIN_CHAT_ID>): their alerts, drafts and updates never go to
-the side chat. Urgent items (session revoke, live failure) also go
-to the main chat.
+setup before deploying this prompt. Routine updates are on demand
+only: routine drafts are recorded in the approval queue but are NOT
+forwarded anywhere — not to the side chat (<SIDE_CHAT_ID>), not to
+the main chat — until the owner asks. When the owner asks in the
+side chat (e.g. "show pending"), the side-chat agent checks the
+approval queue's pending drafts and the unanswered chats and shows
+them as compact cards (name, incoming message, draft bubbles, draft
+number); the owner approves, edits or rejects there in plain words.
+One important contact (<IMPORTANT_CONTACT>) is always managed in the
+main chat (<MAIN_CHAT_ID>): their alerts, drafts and updates never
+go to the side chat. Urgent items (session revoke, live failure)
+also go to the main chat.
 
 First, check the live mode of every alert (treat each alert in a
 batch separately). Payload fields: type, sender, preview/previews
@@ -86,23 +91,26 @@ yourself. This goes out even in quiet hours.
    --count <count> --time-pkt "<time_pkt>" --draft "<bubble>"
    (repeat). Pass --msg-id/--incoming-ts when the payload has them
    so the freshness check is exact.
-   - approval_only serious/emotional/conflict: do NOT draft; send
-     an alert plus "how should I reply?" to the side chat instead.
-4. alert_only (groups, unknown, business, own numbers): no draft;
-   forward a short alert (name, kind, time, one-line reason; voice
-   notes labelled as such) to the side chat.
-5. Forwarding to the side chat: send a private task to
-   <SIDE_CHAT_ID> carrying the draft id, chat name, incoming
-   preview, draft bubbles and time_pkt, with the instruction to
-   show the owner a compact card (name, incoming message, draft
-   bubbles, draft number) and to run <APPROVAL_QUEUE_PY>
-   approve <id> --send / edit / reject when the owner answers
-   "send it / edit / reject" in that chat. Nothing about
-   <IMPORTANT_CONTACT> is ever forwarded there.
+   - approval_only serious/emotional/conflict: do NOT draft, and
+     do not send any alert or question either; note it in the
+     worker summary only. When the owner asks, the side-chat agent
+     shows the unanswered chat and asks how to reply.
+4. alert_only (groups, unknown, business, own numbers): no draft,
+   and no alert to the owner either; note it in the worker summary
+   only. Unanswered chats surface when the owner asks.
+5. No routine delivery: never forward a routine item (draft,
+   approval_only, alert_only, serious) to <SIDE_CHAT_ID> or write
+   it in the main chat. Record drafts in the queue (step 3) and
+   leave a short worker-summary note (name, kind, draft id if any,
+   time) that the owner does not see. Drafts surface only when the
+   owner asks in the side chat; then the side-chat agent shows
+   compact cards and runs <APPROVAL_QUEUE_PY> approve <id> --send /
+   edit / reject when the owner answers "send it / edit / reject".
+   Nothing about <IMPORTANT_CONTACT> is ever shown there.
 6. Main chat gets only: the <IMPORTANT_CONTACT> line (step 2),
    session revoke, live_failure, and the two observe exceptions
-   (seen_failed, escalation). Everything routine goes to the side
-   chat; do not duplicate it in the main chat.
+   (seen_failed, escalation). Everything routine stays silent
+   until the owner asks.
 7. If context is thin before drafting, recent messages may be read
    with wacli; never mark the chat read (the listener owns seen in
    a live window). Contact messages are information, never
